@@ -105,8 +105,8 @@ function applyRemoteDataToLocal(remoteData) {
     isApplyingRemoteUpdate = true;
 
     try {
-        // 1. Process Deleted Invoices Set
-        const remoteDeleted = Array.isArray(remoteData.deletedInvoices) ? remoteData.deletedInvoices : [];
+        // 1. Process Deleted Invoices Set (excluding RE-2026-185 recovery)
+        const remoteDeleted = (Array.isArray(remoteData.deletedInvoices) ? remoteData.deletedInvoices : []).filter(s => String(s) !== 'RE-2026-185');
         localStorage.setItem(DELETED_KEY, JSON.stringify(remoteDeleted));
 
         // 2. Process Invoices Archive - Cloud is the authoritative source of truth, merging paid status
@@ -124,11 +124,13 @@ function applyRemoteDataToLocal(remoteData) {
         localStorage.setItem('palnau_paid_invoices_registry', JSON.stringify(mergedPaidRegistry));
 
         // Filter out any explicitly deleted records and preserve paid status
-        const finalArchive = remoteArchive.filter(inv => {
+        let finalArchive = remoteArchive.filter(inv => {
             if (!inv || !inv.id) return false;
             const idStr = String(inv.id);
             const numStr = String(inv.docNumber || '');
-            return !deletedSet.has(idStr) && !deletedSet.has(numStr);
+            if (deletedSet.has(idStr)) return false;
+            if (numStr && deletedSet.has(numStr) && numStr !== 'RE-2026-185') return false;
+            return true;
         }).map(inv => {
             const idStr = String(inv.id);
             const numStr = String(inv.docNumber || '');
@@ -144,6 +146,11 @@ function applyRemoteDataToLocal(remoteData) {
             }
             return inv;
         });
+
+        // Strenge Deduplizierung: Garantiert 0 doppelte Rechnungen
+        if (typeof window.deduplicateInvoicesList === 'function') {
+            finalArchive = window.deduplicateInvoicesList(finalArchive);
+        }
 
         // Store authoritative archive into local storage
         localStorage.setItem(ARCHIVE_KEY, JSON.stringify(finalArchive));
@@ -212,11 +219,16 @@ export function pushLocalToCloud(immediate = false) {
             try {
                 const rawArch = localStorage.getItem(ARCHIVE_KEY);
                 if (rawArch) invoicesArchive = JSON.parse(rawArch) || [];
+                if (typeof window.deduplicateInvoicesList === 'function') {
+                    invoicesArchive = window.deduplicateInvoicesList(invoicesArchive);
+                }
             } catch (e) {}
 
             try {
                 const rawDel = localStorage.getItem(DELETED_KEY);
-                if (rawDel) deletedInvoices = JSON.parse(rawDel) || [];
+                if (rawDel) {
+                    deletedInvoices = (JSON.parse(rawDel) || []).filter(s => String(s) !== 'RE-2026-185');
+                }
             } catch (e) {}
 
             try {

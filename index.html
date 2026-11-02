@@ -293,12 +293,19 @@
                     <span class="sync-dot"></span>
                     <span class="sync-text">Cloud Sync</span>
                 </div>
-                <button type="button" class="neu-btn" onclick="clearAllInvoicesArchive()" title="Alle Belege im Archiv löschen" style="font-size: 0.8rem; padding: 7px 12px; display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; background: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; cursor: pointer;">
+                <button type="button" id="btn-open-admin-trash" class="neu-btn" onclick="openAdminTrashModal()" title="Admin-Papierkorb: Gelöschte Belege einsehen & wiederherstellen" style="font-size: 0.8rem; padding: 7px 12px; display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; background: #f8fafc; color: #475569; border: 1px solid #cbd5e1; cursor: pointer;">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="3 6 5 6 21 6"></polyline>
                         <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
                     </svg>
-                    <span>Archiv leeren</span>
+                    <span>Papierkorb (<span id="trash-items-count">0</span>)</span>
+                </button>
+                <button type="button" class="neu-btn" onclick="promptAdminClearArchive()" title="Archiv leeren (Nur mit Admin-Passwort)" style="font-size: 0.8rem; padding: 7px 12px; display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; background: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; cursor: pointer;">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                    </svg>
+                    <span>Archiv leeren (Admin)</span>
                 </button>
                 <button type="button" class="neu-btn neu-btn-primary" onclick="createNewInvoiceInGenerator()" title="Neue Rechnung anlegen">
                     <span>Neuer Beleg</span>
@@ -475,12 +482,12 @@
                         </svg>
                         <span id="btn-export-archive-text">Ausgewählte als PDF-Archiv (.zip) exportieren</span>
                     </button>
-                    <button type="button" class="neu-btn" onclick="deleteSelectedOverviewInvoices()" style="font-size: 0.8rem; padding: 6px 14px; background: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 8px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+                    <button type="button" class="neu-btn" onclick="promptAdminDeleteSelectedInvoices()" style="font-size: 0.8rem; padding: 6px 14px; background: #fff1f2; color: #e11d48; border: 1px solid #fecdd3; border-radius: 8px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;" title="Ausgewählte Rechnungen nur mit Admin-Passwort löschbar">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                            <polyline points="3 6 5 6 21 6"></polyline>
-                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
                         </svg>
-                        <span>Ausgewählte löschen</span>
+                        <span>🔒 Ausgewählte löschen (Admin)</span>
                     </button>
                 </div>
             </div>
@@ -2101,8 +2108,8 @@
                     <button type="button" class="neu-btn" id="btn-reset" onclick="resetCurrentDoc()" title="Aktuellen Beleg leeren" style="width: 100%; justify-content: center; color: #dc2626;">
                         Formular leeren
                     </button>
-                    <button type="button" class="neu-btn" id="btn-delete-active-doc" onclick="deleteCurrentActiveInvoice()" title="Diesen gespeicherten Beleg aus dem Archiv löschen" style="width: 100%; justify-content: center; color: #dc2626; display: none;">
-                        Beleg aus Archiv löschen
+                    <button type="button" class="neu-btn" id="btn-delete-active-doc" onclick="promptAdminDeleteCurrentActiveInvoice()" title="Diesen gespeicherten Beleg nur mit Admin-Passwort löschen" style="width: 100%; justify-content: center; color: #dc2626; display: none; align-items: center; gap: 6px;">
+                        <span>🔒 Beleg löschen (Admin-Passwort)</span>
                     </button>
                     <button type="button" class="neu-btn" id="btn-print" style="width: 100%; justify-content: center;">
                         Drucken / Print
@@ -3030,6 +3037,9 @@
                         <div style="margin: 0; font-size: 0.8rem; color: #64748b;">
                             Rechtssicheres Mahnschreiben für überfällige Rechnungen • Druckfertig & E-Mail-Export
                         </div>
+                        <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 4px 10px; margin-top: 5px; font-size: 0.74rem; color: #166534; font-weight: 600;">
+                            🔒 Feste Originalrechnung: Ein Mahnschreiben ist ein reines Druckdokument und generiert niemals eine zweite Rechnung.
+                        </div>
                     </div>
                 </div>
                 <button type="button" class="neu-btn" onclick="closeDunningModal()" style="padding: 6px 12px; font-size: 0.9rem;" title="Schließen">✕</button>
@@ -3185,6 +3195,109 @@
                 </button>
                 <button type="button" class="neu-btn neu-btn-danger" id="confirm-modal-ok-btn" onclick="executeAppConfirmOk(event)" style="padding: 8px 20px; font-weight: 700; font-size: 0.9rem; background: #dc2626; color: #ffffff; border-color: #b91c1c;">
                     Unwiderruflich löschen
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ====================================================================
+         ADMIN-SICHERHEITSFREIGABE (PASSWORT-SCHUTZ GEGEN BELEGLÖSCHUNG)
+         ==================================================================== -->
+    <div class="catalog-modal-backdrop" id="admin-auth-delete-modal" style="display: none; z-index: 10070;" onclick="if(event.target===this) closeAdminAuthModal()">
+        <div class="catalog-modal-window" style="max-width: 500px; padding: 0; overflow: hidden; border-radius: 16px; border: 1.5px solid #cbd5e1; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35);">
+            <div class="modal-header-bar" style="background: linear-gradient(135deg, #0f172a, #1e293b); color: #ffffff; padding: 16px 20px; border-bottom: 1px solid #334155; display: flex; align-items: center; justify-content: space-between;">
+                <div style="display: flex; align-items: center; gap: 12px;">
+                    <span style="display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 10px; background: rgba(239, 68, 68, 0.2); color: #f87171; flex-shrink: 0; font-size: 1.1rem;">
+                        🔒
+                    </span>
+                    <div>
+                        <h2 style="margin: 0; font-size: 1.05rem; font-weight: 700; color: #ffffff;">Admin-Sicherheitsfreigabe</h2>
+                        <div style="font-size: 0.76rem; color: #94a3b8; margin-top: 2px;">GoBD-Löschschutz • Nur für Administrator Andrei Priala</div>
+                    </div>
+                </div>
+                <button type="button" class="neu-btn" onclick="closeAdminAuthModal()" style="padding: 4px 10px; font-size: 0.85rem; background: rgba(255,255,255,0.1); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.15);" title="Schließen">✕</button>
+            </div>
+            
+            <div style="padding: 20px 24px; background: #f8fafc;">
+                <!-- GoBD Legal Notice -->
+                <div style="background: #fef2f2; border: 1.5px solid #fecaca; border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; display: flex; align-items: flex-start; gap: 10px;">
+                    <span style="font-size: 1.2rem; line-height: 1;">⚖️</span>
+                    <div style="font-size: 0.8rem; color: #991b1b; line-height: 1.45;">
+                        <strong>Gesetzlicher Belegschutz (§ 14 UStG / § 147 AO):</strong>
+                        Rechnungen dürfen im laufenden Geschäftsjahr nicht von Mitarbeitern gelöscht werden. Die Löschung ist ausschließlich dem <strong>Administrator (Andrei Priala)</strong> per Master-Passwort vorbehalten.
+                    </div>
+                </div>
+
+                <!-- Invoice Details Target Preview -->
+                <div id="admin-auth-target-preview" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px;">
+                    <!-- Dynamically set -->
+                </div>
+
+                <!-- Password Input -->
+                <div style="margin-bottom: 12px;">
+                    <label for="admin-auth-password" style="display: block; font-size: 0.82rem; font-weight: 700; color: #1e293b; margin-bottom: 6px;">
+                        Admin Master-Passwort:
+                    </label>
+                    <div style="position: relative;">
+                        <input type="password" id="admin-auth-password" class="neu-input" placeholder="Passwort eingeben..." style="width: 100%; padding: 10px 42px 10px 14px; border: 1.5px solid #cbd5e1; border-radius: 8px; font-size: 0.95rem; background: #ffffff;" onkeydown="if(event.key==='Enter') submitAdminDeleteAuth()">
+                        <button type="button" onclick="toggleAdminPasswordVisibility()" style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: none; border: none; cursor: pointer; color: #64748b; font-size: 1rem; padding: 4px;" title="Passwort anzeigen">👁️</button>
+                    </div>
+                    <div id="admin-auth-error-msg" style="color: #dc2626; font-size: 0.78rem; font-weight: 700; margin-top: 6px; display: none;"></div>
+                    <div style="font-size: 0.74rem; color: #64748b; margin-top: 5px;">
+                        🔒 Nur autorisierter Administrator (Andrei Priala)
+                    </div>
+                </div>
+
+                <!-- Optional Reason for Audit Log -->
+                <div>
+                    <label for="admin-auth-reason" style="display: block; font-size: 0.78rem; font-weight: 600; color: #475569; margin-bottom: 4px;">
+                        Begründung für Revisionsprotokoll (optional):
+                    </label>
+                    <input type="text" id="admin-auth-reason" class="neu-input" placeholder="z.B. Falscheingabe, Storno durch Korrekturbeleg, Testrechnung" style="width: 100%; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.82rem; background: #ffffff;">
+                </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; background: #ffffff; border-top: 1px solid #e2e8f0;">
+                <button type="button" class="neu-btn" onclick="closeAdminAuthModal()" style="padding: 8px 18px; font-weight: 600; font-size: 0.88rem;">
+                    Abbrechen
+                </button>
+                <button type="button" id="btn-admin-auth-submit" class="neu-btn" onclick="submitAdminDeleteAuth()" style="padding: 8px 20px; font-weight: 700; font-size: 0.88rem; background: #dc2626; color: #ffffff; border: 1px solid #b91c1c; box-shadow: 0 2px 6px rgba(220, 38, 38, 0.25);">
+                    🔒 Als Admin autorisieren & löschen
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ====================================================================
+         ADMIN-PAPIERKORB & SICHERHEITSARCHIV (KEINE RECHNUNG GEHT JEMALS VERLOREN)
+         ==================================================================== -->
+    <div class="catalog-modal-backdrop" id="admin-trash-modal" style="display: none; z-index: 10070;" onclick="if(event.target===this) closeAdminTrashModal()">
+        <div class="catalog-modal-window" style="max-width: 680px; width: 95%; padding: 0; overflow: hidden; border-radius: 16px; border: 1px solid #cbd5e1; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35);">
+            <div class="modal-header-bar" style="background: linear-gradient(135deg, #1e293b, #334155); color: #ffffff; padding: 16px 20px; border-bottom: 1px solid #475569; display: flex; align-items: center; justify-content: space-between;">
+                <div style="display: flex; align-items: center; gap: 12px;">
+                    <span style="display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 10px; background: rgba(255, 255, 255, 0.12); color: #ffffff; flex-shrink: 0; font-size: 1.1rem;">
+                        🗑️
+                    </span>
+                    <div>
+                        <h2 style="margin: 0; font-size: 1.1rem; font-weight: 700; color: #ffffff;">Admin-Papierkorb & Belegsicherung</h2>
+                        <div style="font-size: 0.76rem; color: #cbd5e1; margin-top: 2px;">Gelöschte Belege können hier jederzeit mit 1 Klick wiederhergestellt werden</div>
+                    </div>
+                </div>
+                <button type="button" class="neu-btn" onclick="closeAdminTrashModal()" style="padding: 4px 10px; font-size: 0.85rem; background: rgba(255,255,255,0.1); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.15);" title="Schließen">✕</button>
+            </div>
+            
+            <div style="padding: 20px; background: #f8fafc; max-height: 65vh; overflow-y: auto;">
+                <div id="admin-trash-list-container">
+                    <!-- Dynamic Trash List -->
+                </div>
+            </div>
+
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 20px; background: #ffffff; border-top: 1px solid #e2e8f0;">
+                <button type="button" class="neu-btn" onclick="restoreAllInvoicesFromTrash()" id="btn-restore-all-trash" style="padding: 7px 14px; font-size: 0.82rem; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; font-weight: 700; display: none;">
+                    🔄 Alle Belege wiederherstellen
+                </button>
+                <button type="button" class="neu-btn" onclick="closeAdminTrashModal()" style="padding: 7px 18px; font-weight: 600; font-size: 0.85rem; margin-left: auto;">
+                    Schließen
                 </button>
             </div>
         </div>

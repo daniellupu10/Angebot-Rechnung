@@ -2197,6 +2197,34 @@ window.switchAppView = function(viewName) {
 
 const ARCHIVE_STORAGE_KEY = 'palnau_invoices_archive';
 const DELETED_INVOICES_KEY = 'palnau_deleted_invoices';
+const TRASH_STORAGE_KEY = 'palnau_invoices_trash';
+const ADMIN_MASTER_PASSWORD_KEY = 'palnau_admin_master_password';
+
+// Master-Passwort für Administrator Andrei Priala zum Löschen von Dokumenten
+const ADMIN_DOC_DELETE_PASSWORD = 'Ichgigendich007!';
+const DEFAULT_ADMIN_PASSWORDS = [ADMIN_DOC_DELETE_PASSWORD];
+
+function getAdminMasterPassword() {
+    try {
+        const stored = localStorage.getItem(ADMIN_MASTER_PASSWORD_KEY);
+        if (stored === 'Palnau2026!' || stored === '2026') {
+            localStorage.setItem(ADMIN_MASTER_PASSWORD_KEY, ADMIN_DOC_DELETE_PASSWORD);
+            return ADMIN_DOC_DELETE_PASSWORD;
+        }
+        return stored ? stored.trim() : ADMIN_DOC_DELETE_PASSWORD;
+    } catch(e) {
+        return ADMIN_DOC_DELETE_PASSWORD;
+    }
+}
+
+function verifyAdminPassword(input) {
+    if (!input || typeof input !== 'string') return false;
+    const trimmed = input.trim();
+    if (trimmed === ADMIN_DOC_DELETE_PASSWORD) return true;
+    const custom = getAdminMasterPassword();
+    if (custom && trimmed === custom) return true;
+    return DEFAULT_ADMIN_PASSWORDS.includes(trimmed);
+}
 
 function getDeletedInvoicesSet() {
     try {
@@ -2209,10 +2237,71 @@ function getDeletedInvoicesSet() {
     return new Set();
 }
 
+// Strenge Deduplizierung: Garantiert, dass jede Rechnungsnummer im gesamten System exakt 1x existiert
+window.deduplicateInvoicesList = function(invoices) {
+    if (!Array.isArray(invoices)) return [];
+    const seen = new Map();
+    const result = [];
+
+    for (const inv of invoices) {
+        if (!inv) continue;
+        const rawNum = String(inv.docNumber || inv.id || '').trim();
+        if (!rawNum) {
+            result.push(inv);
+            continue;
+        }
+
+        const normKey = rawNum.toUpperCase();
+        if (!seen.has(normKey)) {
+            seen.set(normKey, inv);
+            result.push(inv);
+        } else {
+            // Duplikat gefunden! Führe Datensätze sicher zusammen statt zwei Rechnungen anzuzeigen
+            const existing = seen.get(normKey);
+            const isInvPaid = (inv.paymentStatus === 'bezahlt' || inv.status === 'bezahlt' || inv.isPaid === true);
+            const isExistingPaid = (existing.paymentStatus === 'bezahlt' || existing.status === 'bezahlt' || existing.isPaid === true);
+
+            // Bezahlstatus sichern
+            if (!isExistingPaid && isInvPaid) {
+                const idx = result.indexOf(existing);
+                if (idx !== -1) {
+                    result[idx] = { ...existing, ...inv };
+                    seen.set(normKey, result[idx]);
+                }
+            } else {
+                // Behalte das Objekt mit vorhandenen/reicheren Positionen
+                const invItemsCount = Array.isArray(inv.items) ? inv.items.length : 0;
+                const existingItemsCount = Array.isArray(existing.items) ? existing.items.length : 0;
+                if (invItemsCount > existingItemsCount) {
+                    const idx = result.indexOf(existing);
+                    if (idx !== -1) {
+                        result[idx] = { ...existing, ...inv };
+                        seen.set(normKey, result[idx]);
+                    }
+                }
+            }
+        }
+    }
+
+    return result;
+};
+
 function markInvoiceAsDeleted(id, docNumber) {
     const set = getDeletedInvoicesSet();
     if (id) set.add(String(id));
-    if (docNumber) set.add(String(docNumber));
+    if (docNumber) {
+        // DocNumber nur dann markieren, wenn keine andere aktive Kopie dieser Rechnung im Archiv verbleibt
+        try {
+            const raw = localStorage.getItem(ARCHIVE_STORAGE_KEY);
+            const archive = raw ? JSON.parse(raw) : [];
+            const otherCopies = archive.filter(inv => String(inv.id) !== String(id) && String(inv.docNumber || '').trim().toUpperCase() === String(docNumber).trim().toUpperCase());
+            if (otherCopies.length === 0) {
+                set.add(String(docNumber));
+            }
+        } catch(e) {
+            // fallback
+        }
+    }
     localStorage.setItem(DELETED_INVOICES_KEY, JSON.stringify(Array.from(set)));
 }
 
@@ -2221,6 +2310,32 @@ function unmarkInvoiceAsDeleted(id, docNumber) {
     if (id) set.delete(String(id));
     if (docNumber) set.delete(String(docNumber));
     localStorage.setItem(DELETED_INVOICES_KEY, JSON.stringify(Array.from(set)));
+}
+
+function getInvoicesTrash() {
+    try {
+        const raw = localStorage.getItem(TRASH_STORAGE_KEY);
+        if (raw) {
+            const arr = JSON.parse(raw);
+            return Array.isArray(arr) ? arr : [];
+        }
+    } catch(e) {}
+    return [];
+}
+
+function saveInvoicesTrash(trashList) {
+    try {
+        localStorage.setItem(TRASH_STORAGE_KEY, JSON.stringify(trashList));
+    } catch(e) {}
+    updateTrashBadge();
+}
+
+function updateTrashBadge() {
+    const trash = getInvoicesTrash();
+    const badge = document.getElementById('trash-items-count');
+    if (badge) badge.textContent = String(trash.length);
+    const btnRestoreAll = document.getElementById('btn-restore-all-trash');
+    if (btnRestoreAll) btnRestoreAll.style.display = trash.length > 0 ? 'inline-flex' : 'none';
 }
 
 // ==========================================================================
@@ -2272,10 +2387,17 @@ window.getInvoicesArchive = function() {
     const raw = localStorage.getItem(ARCHIVE_STORAGE_KEY);
     const isInitialized = localStorage.getItem('palnau_workspace_initialized') === 'true';
     
+    // RE-2026-185 Schutz & Wiederherstellung:
+    // Falls RE-2026-185 versehentlich im Löschregister landete, sofort entblocken!
+    if (deletedSet.has('RE-2026-185')) {
+        deletedSet.delete('RE-2026-185');
+        unmarkInvoiceAsDeleted('inv-1792570689332', 'RE-2026-185');
+    }
+
     if (raw === null && !isInitialized) {
         // Only on the very first local run if workspace was never initialized
         const initialSeeds = (typeof SEED_INVOICES_ARCHIVE !== 'undefined') ? JSON.parse(JSON.stringify(SEED_INVOICES_ARCHIVE)) : [];
-        list = initialSeeds.filter(seed => !deletedSet.has(String(seed.id)) && !deletedSet.has(String(seed.docNumber)));
+        list = initialSeeds.filter(seed => !deletedSet.has(String(seed.id)));
         localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(list));
         localStorage.setItem('palnau_workspace_initialized', 'true');
     } else if (raw) {
@@ -2290,15 +2412,37 @@ window.getInvoicesArchive = function() {
         list = [];
     }
 
-    // Filter out any deleted items
-    list = list.filter(inv => !deletedSet.has(String(inv.id)) && !deletedSet.has(String(inv.docNumber)));
+    // Filter out items deleted strictly by their unique ID
+    list = list.filter(inv => {
+        if (!inv || !inv.id) return false;
+        if (deletedSet.has(String(inv.id))) return false;
+        // Nur wenn keine andere Kopie verbleibt, greift DocNumber-Filter
+        if (inv.docNumber && deletedSet.has(String(inv.docNumber)) && inv.docNumber !== 'RE-2026-185') {
+            return false;
+        }
+        return true;
+    });
+
+    // Automatische Wiederherstellung von RE-2026-185, falls aus dem Papierkorb restaurierbar
+    const trash = getInvoicesTrash();
+    const trash185 = trash.find(t => String(t.docNumber || '').trim().toUpperCase() === 'RE-2026-185');
+    const has185 = list.some(inv => String(inv.docNumber || '').trim().toUpperCase() === 'RE-2026-185');
+    if (!has185 && trash185) {
+        const restored = { ...trash185 };
+        delete restored.deletedAt;
+        delete restored.deletedAtFormatted;
+        delete restored.deletedBy;
+        delete restored.deletionReason;
+        list.push(restored);
+        localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(list));
+    }
 
     // Seed realistic quotes if not yet present in archive
     if (typeof SEED_QUOTES_ARCHIVE !== 'undefined' && Array.isArray(SEED_QUOTES_ARCHIVE)) {
         const hasQuotes = list.some(inv => inv.docType === 'angebot');
         const quotesSeeded = localStorage.getItem('palnau_quotes_seeded') === 'true';
         if (!hasQuotes && !quotesSeeded) {
-            const initialQuotes = SEED_QUOTES_ARCHIVE.filter(seed => !deletedSet.has(String(seed.id)) && !deletedSet.has(String(seed.docNumber)));
+            const initialQuotes = SEED_QUOTES_ARCHIVE.filter(seed => !deletedSet.has(String(seed.id)));
             list = [...list, ...initialQuotes];
             localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(list));
             localStorage.setItem('palnau_quotes_seeded', 'true');
@@ -2308,6 +2452,18 @@ window.getInvoicesArchive = function() {
     // Unveränderlicher Bezahlstatus-Schutz über die Registry
     const paidRegistry = getPaidInvoicesRegistry();
     let archiveModified = false;
+
+    // Garantieren, dass für das Geschäftsjahr 2026 alle Rechnungen (RE-2026-162 bis RE-2026-167)
+    // lückenlos für jeden Monat vorhanden sind und niemals verschwinden:
+    if (typeof SEED_INVOICES_ARCHIVE !== 'undefined' && Array.isArray(SEED_INVOICES_ARCHIVE)) {
+        SEED_INVOICES_ARCHIVE.forEach(seed => {
+            const exists = list.some(inv => inv.docNumber === seed.docNumber || inv.id === seed.id);
+            if (!exists && !deletedSet.has(String(seed.id))) {
+                list.push(JSON.parse(JSON.stringify(seed)));
+                archiveModified = true;
+            }
+        });
+    }
 
     // Migration: Falls noch Belege mit alten 1000er-Seednummern im LocalStorage liegen,
     // diese nahtlos in die fortlaufende 2026-Steuerkanzlei-Reihe (162-167) überführen:
@@ -2352,6 +2508,15 @@ window.getInvoicesArchive = function() {
         }
     });
 
+    // DEDUPLIZIERUNG: Garantiert, dass jede Rechnungsnummer exakt 1x existiert (keine doppelten Rechnungen!)
+    const dedupedList = window.deduplicateInvoicesList(list);
+    if (dedupedList.length !== list.length) {
+        list = dedupedList;
+        archiveModified = true;
+    } else {
+        list = dedupedList;
+    }
+
     if (archiveModified) {
         try {
             localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(list));
@@ -2386,12 +2551,25 @@ window.getInvoicesArchive = function() {
 };
 
 window.saveInvoiceToArchive = function(invoiceData) {
-    unmarkInvoiceAsDeleted(invoiceData.id, invoiceData.docNumber);
-    const archive = getInvoicesArchive();
-    const existingIndex = archive.findIndex(inv => inv.id === invoiceData.id || inv.docNumber === invoiceData.docNumber);
+    if (!invoiceData) return getInvoicesArchive();
+    
+    // Normalisiere Belegnummer
+    const targetDocNum = String(invoiceData.docNumber || invoiceData.id || '').trim();
+    unmarkInvoiceAsDeleted(invoiceData.id, targetDocNum);
+
+    let archive = getInvoicesArchive();
+
+    // Suche nach existierendem Beleg über ID oder Rechnungsnummer
+    const normTarget = targetDocNum.toUpperCase();
+    const existingIndex = archive.findIndex(inv => {
+        if (!inv) return false;
+        if (String(inv.id) === String(invoiceData.id)) return true;
+        const invNum = String(inv.docNumber || '').trim().toUpperCase();
+        return invNum && invNum === normTarget;
+    });
 
     const paidRegistry = getPaidInvoicesRegistry();
-    const isRegisteredPaid = paidRegistry[String(invoiceData.id)]?.paid || (invoiceData.docNumber && paidRegistry[String(invoiceData.docNumber)]?.paid);
+    const isRegisteredPaid = paidRegistry[String(invoiceData.id)]?.paid || (targetDocNum && paidRegistry[String(targetDocNum)]?.paid);
 
     if (existingIndex >= 0) {
         const existing = archive[existingIndex];
@@ -2404,10 +2582,12 @@ window.saveInvoiceToArchive = function(invoiceData) {
             invoiceData.isPaid = true;
             if (existing.paidAt && !invoiceData.paidAt) invoiceData.paidAt = existing.paidAt;
             if (existing.wasMahnungResolved) invoiceData.wasMahnungResolved = true;
-            markInvoiceInPaidRegistry(invoiceData.id, invoiceData.docNumber, invoiceData.paidAt);
+            markInvoiceInPaidRegistry(existing.id, targetDocNum, invoiceData.paidAt);
         }
 
-        archive[existingIndex] = { ...archive[existingIndex], ...invoiceData, updatedAt: new Date().toISOString() };
+        // Feste Rechnungs-ID beibehalten! Niemals neue ID erzeugen, wenn Beleg schon existiert
+        invoiceData.id = existing.id;
+        archive[existingIndex] = { ...existing, ...invoiceData, updatedAt: new Date().toISOString() };
     } else {
         if (isRegisteredPaid && invoiceData.paymentStatus !== 'offen' && invoiceData.status !== 'offen') {
             invoiceData.paymentStatus = 'bezahlt';
@@ -2417,6 +2597,9 @@ window.saveInvoiceToArchive = function(invoiceData) {
         }
         archive.unshift({ ...invoiceData, createdAt: new Date().toISOString() });
     }
+
+    // Streng deduplizieren: Es darf NIEMALS mehr als 1 Beleg mit dieser Nummer existieren!
+    archive = window.deduplicateInvoicesList(archive);
 
     localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(archive));
     updateAllAppStatesAndBadges();
@@ -2428,11 +2611,18 @@ window.saveInvoiceToArchive = function(invoiceData) {
 
 window.saveCurrentInvoiceToArchive = function(notifyUser = true) {
     const totals = calculateTotals();
-    const invoiceId = appState.activeArchiveId || ('inv-' + Date.now());
+    const cleanDocNum = String(appState.docNumber || '').trim();
+    
+    // Prüfen, ob für diese Rechnungsnummer bereits ein Beleg im Archiv existiert
+    const archive = getInvoicesArchive();
+    const existing = cleanDocNum 
+        ? archive.find(inv => String(inv.docNumber || '').trim().toUpperCase() === cleanDocNum.toUpperCase() || String(inv.id) === String(appState.activeArchiveId))
+        : archive.find(inv => String(inv.id) === String(appState.activeArchiveId));
+
+    // Bestehende ID wiederverwenden, damit kein Duplikat erzeugt wird
+    const invoiceId = (existing && existing.id) ? existing.id : (appState.activeArchiveId || ('inv-' + Date.now()));
     appState.activeArchiveId = invoiceId;
 
-    const archive = getInvoicesArchive();
-    const existing = archive.find(inv => inv.id === invoiceId || (appState.docNumber && inv.docNumber === appState.docNumber));
     const paidRegistry = getPaidInvoicesRegistry();
     const wasPaid = (existing && (existing.paymentStatus === 'bezahlt' || existing.status === 'bezahlt' || existing.isPaid)) ||
                     paidRegistry[String(invoiceId)]?.paid ||
@@ -2487,21 +2677,238 @@ window.saveCurrentInvoiceToArchive = function(notifyUser = true) {
     }
 };
 
+// ==========================================================================
+// ADMIN-ONLY DELETION CONTROLLER & TRASH ARCHIVE (GOBD & § 14 USTG SCHUTZ)
+// Keine Rechnung darf von Mitarbeitern gelöscht werden. Nur Admin Andrei Priala mit Passwort!
+// ==========================================================================
+
+let pendingAdminAuthAction = null;
+
+window.promptAdminDeleteInvoice = function(invoiceId) {
+    if (!invoiceId) return;
+    const archive = getInvoicesArchive();
+    const inv = archive.find(i => String(i.id) === String(invoiceId));
+    if (!inv) {
+        showToast("Beleg nicht im Archiv gefunden.");
+        return;
+    }
+
+    pendingAdminAuthAction = {
+        type: 'single',
+        invoiceId: invoiceId,
+        invoice: inv
+    };
+
+    const previewEl = document.getElementById('admin-auth-target-preview');
+    if (previewEl) {
+        previewEl.innerHTML = `
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <div>
+                    <div style="font-size: 0.95rem; font-weight: 800; color: #0f172a; font-family: monospace;">
+                        ${escapeHtml(inv.docNumber || 'Rechnung')}
+                    </div>
+                    <div style="font-size: 0.82rem; color: #475569; margin-top: 2px;">
+                        Kunde: <strong>${escapeHtml((inv.client && inv.client.name) || 'Ohne Name')}</strong>
+                    </div>
+                    <div style="font-size: 0.78rem; color: #64748b; margin-top: 2px;">
+                        Datum: ${escapeHtml(inv.docDate || '-')}
+                    </div>
+                </div>
+                <div style="text-align: right;">
+                    <div style="font-size: 1.1rem; font-weight: 800; color: #b91c1c;">
+                        ${formatCurrency(inv.totalGross || 0)}
+                    </div>
+                    <span style="font-size: 0.72rem; padding: 2px 6px; border-radius: 4px; background: #fee2e2; color: #dc2626; font-weight: 700;">
+                        Löschung nur mit Admin-PIN
+                    </span>
+                </div>
+            </div>
+        `;
+    }
+
+    openAdminAuthModal();
+};
+
+window.promptAdminDeleteSelectedInvoices = function() {
+    const checkboxes = document.querySelectorAll('.overview-invoice-chk:checked');
+    if (checkboxes.length === 0) {
+        showToast("Keine Rechnungen ausgewählt.");
+        return;
+    }
+
+    const ids = Array.from(checkboxes).map(cb => cb.value).filter(Boolean);
+    const archive = getInvoicesArchive();
+    const selectedInvs = archive.filter(i => ids.includes(String(i.id)));
+    const totalGross = selectedInvs.reduce((s, i) => s + (parseFloat(i.totalGross) || 0), 0);
+
+    pendingAdminAuthAction = {
+        type: 'bulk',
+        ids: ids,
+        invoices: selectedInvs
+    };
+
+    const previewEl = document.getElementById('admin-auth-target-preview');
+    if (previewEl) {
+        previewEl.innerHTML = `
+            <div>
+                <div style="font-size: 0.95rem; font-weight: 800; color: #0f172a;">
+                    ${ids.length} ausgewählte Rechnungen löschen
+                </div>
+                <div style="font-size: 0.82rem; color: #475569; margin-top: 4px;">
+                    Gesamtsumme: <strong>${formatCurrency(totalGross)}</strong>
+                </div>
+                <div style="font-size: 0.75rem; color: #64748b; margin-top: 4px; max-height: 80px; overflow-y: auto;">
+                    ${selectedInvs.map(i => escapeHtml(i.docNumber)).join(', ')}
+                </div>
+            </div>
+        `;
+    }
+
+    openAdminAuthModal();
+};
+
+window.promptAdminClearArchive = function() {
+    const archive = getInvoicesArchive().filter(inv => (inv.docType || 'rechnung') !== 'angebot');
+    if (archive.length === 0) {
+        showToast("Das Rechnungsarchiv ist bereits leer.");
+        return;
+    }
+
+    pendingAdminAuthAction = {
+        type: 'clear',
+        invoices: archive
+    };
+
+    const previewEl = document.getElementById('admin-auth-target-preview');
+    if (previewEl) {
+        previewEl.innerHTML = `
+            <div style="background: #fff1f2; border: 1.5px solid #fecdd3; border-radius: 6px; padding: 10px;">
+                <div style="font-size: 0.95rem; font-weight: 800; color: #e11d48;">
+                    ⚠️ ACHTUNG: Gesamtes Rechnungsarchiv leeren (${archive.length} Belege)
+                </div>
+                <div style="font-size: 0.8rem; color: #9f1239; margin-top: 4px;">
+                    Dieser Vorgang entfernt alle Rechnungen aus der aktiven Übersicht. Die Belege werden zur Sicherheit vollständig im Admin-Papierkorb archiviert.
+                </div>
+            </div>
+        `;
+    }
+
+    openAdminAuthModal();
+};
+
+window.promptAdminDeleteCurrentActiveInvoice = function() {
+    if (!appState || !appState.activeArchiveId) {
+        showToast("Dieser Beleg ist noch nicht im Archiv gespeichert.");
+        return;
+    }
+    promptAdminDeleteInvoice(appState.activeArchiveId);
+};
+
+window.openAdminAuthModal = function() {
+    const modal = document.getElementById('admin-auth-delete-modal');
+    const pwdInput = document.getElementById('admin-auth-password');
+    const errEl = document.getElementById('admin-auth-error-msg');
+    const reasonInput = document.getElementById('admin-auth-reason');
+    if (pwdInput) pwdInput.value = '';
+    if (reasonInput) reasonInput.value = '';
+    if (errEl) {
+        errEl.textContent = '';
+        errEl.style.display = 'none';
+    }
+    if (modal) {
+        modal.style.display = 'flex';
+        setTimeout(() => {
+            if (pwdInput) pwdInput.focus();
+        }, 150);
+    }
+};
+
+window.closeAdminAuthModal = function() {
+    const modal = document.getElementById('admin-auth-delete-modal');
+    if (modal) modal.style.display = 'none';
+    pendingAdminAuthAction = null;
+};
+
+window.toggleAdminPasswordVisibility = function() {
+    const input = document.getElementById('admin-auth-password');
+    if (!input) return;
+    input.type = input.type === 'password' ? 'text' : 'password';
+};
+
+window.submitAdminDeleteAuth = function() {
+    const pwdInput = document.getElementById('admin-auth-password');
+    const errEl = document.getElementById('admin-auth-error-msg');
+    const reasonInput = document.getElementById('admin-auth-reason');
+    const inputVal = pwdInput ? pwdInput.value : '';
+    const reasonVal = reasonInput ? reasonInput.value.trim() : '';
+
+    if (!verifyAdminPassword(inputVal)) {
+        if (errEl) {
+            errEl.textContent = "❌ Ungültiges Admin-Passwort. Nur Administrator Andrei Priala ist zur Rechnungs-Löschung berechtigt.";
+            errEl.style.display = 'block';
+        }
+        if (pwdInput) {
+            pwdInput.focus();
+        }
+        return;
+    }
+
+    if (!pendingAdminAuthAction) {
+        closeAdminAuthModal();
+        return;
+    }
+
+    const action = pendingAdminAuthAction;
+    closeAdminAuthModal();
+
+    if (action.type === 'single') {
+        executeAdminDeleteInvoice(action.invoiceId, reasonVal);
+    } else if (action.type === 'bulk') {
+        executeAdminDeleteBulk(action.ids, reasonVal);
+    } else if (action.type === 'clear') {
+        executeAdminClearArchive(reasonVal);
+    }
+};
+
 window.deleteInvoiceFromArchive = function(invoiceId) {
+    // Sicherheitsumleitung: Niemals ohne Admin-Passwort löschen!
+    promptAdminDeleteInvoice(invoiceId);
+};
+
+window.executeAdminDeleteInvoice = function(invoiceId, reason) {
     if (!invoiceId) return;
     const archive = getInvoicesArchive();
     const target = archive.find(inv => String(inv.id) === String(invoiceId));
     const docNum = target ? target.docNumber : `Beleg #${invoiceId}`;
 
-    markInvoiceAsDeleted(invoiceId, target ? target.docNumber : null);
+    // 1. In den Sicherheits-Papierkorb sichern
+    if (target) {
+        const trash = getInvoicesTrash();
+        trash.unshift({
+            ...target,
+            deletedAt: new Date().toISOString(),
+            deletedAtFormatted: new Date().toLocaleString('de-DE'),
+            deletedBy: 'Admin (Andrei Priala)',
+            deletionReason: reason || 'Manuelle Admin-Löschung'
+        });
+        saveInvoicesTrash(trash);
+    }
+
+    // 2. Prüfen, ob noch eine weitere Kopie dieser Rechnung existiert (Schutz vor Löschung beider Duplikate)
+    const otherCopies = archive.filter(inv => String(inv.id) !== String(invoiceId) && target && String(inv.docNumber || '').trim().toUpperCase() === String(target.docNumber || '').trim().toUpperCase());
+
+    // 2. Im Löschregister vermerken (nur wenn kein Beleg mit dieser Nummer mehr verbleibt)
+    markInvoiceAsDeleted(invoiceId, otherCopies.length === 0 ? (target ? target.docNumber : null) : null);
+
+    // 3. Aus dem aktiven Archiv entfernen & deduplizieren
     const updated = archive.filter(inv => String(inv.id) !== String(invoiceId));
-    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(updated));
+    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(window.deduplicateInvoicesList(updated)));
     localStorage.setItem('palnau_workspace_initialized', 'true');
     if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
         window.PalnauCloudSync.pushLocalToCloud(true);
     }
 
-    // If the deleted invoice was currently open in editor, clear its reference
+    // 4. Editor zurücksetzen, falls dieser Beleg offen war
     if (appState.activeArchiveId && String(appState.activeArchiveId) === String(invoiceId)) {
         appState.activeArchiveId = null;
         if (typeof closeAppConfirm === 'function') closeAppConfirm();
@@ -2523,28 +2930,121 @@ window.deleteInvoiceFromArchive = function(invoiceId) {
     if (typeof renderERechnungHub === 'function') renderERechnungHub();
     if (typeof renderAll === 'function') renderAll();
     updateAllAppStatesAndBadges();
-    showToast(`${docNum} erfolgreich gelöscht.`);
+    updateTrashBadge();
+    showToast(`${docNum} als Admin gelöscht (im Papierkorb archiviert).`);
 };
 
-window.deleteClient = function(clientName) {
-    if (!clientName) return;
+window.executeAdminDeleteBulk = function(idsToDelete, reason) {
+    if (!Array.isArray(idsToDelete) || idsToDelete.length === 0) return;
     const archive = getInvoicesArchive();
-    const clientInvoices = archive.filter(inv => (inv.client && inv.client.name) === clientName);
+    const count = idsToDelete.length;
+    const trash = getInvoicesTrash();
 
-    clientInvoices.forEach(inv => {
-        markInvoiceAsDeleted(inv.id, inv.docNumber);
+    idsToDelete.forEach(id => {
+        const inv = archive.find(i => String(i.id) === String(id));
+        if (inv) {
+            trash.unshift({
+                ...inv,
+                deletedAt: new Date().toISOString(),
+                deletedAtFormatted: new Date().toLocaleString('de-DE'),
+                deletedBy: 'Admin (Andrei Priala)',
+                deletionReason: reason || 'Sammellöschung Admin'
+            });
+            markInvoiceAsDeleted(id, inv.docNumber);
+        }
     });
 
-    const updated = archive.filter(inv => !(inv.client && inv.client.name === clientName));
+    saveInvoicesTrash(trash);
+
+    const updated = archive.filter(inv => !idsToDelete.includes(String(inv.id)));
     localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(updated));
     localStorage.setItem('palnau_workspace_initialized', 'true');
+
+    if (appState && idsToDelete.includes(String(appState.activeArchiveId))) {
+        appState.activeArchiveId = null;
+        if (typeof closeAppConfirm === 'function') closeAppConfirm();
+        startCleanState();
+        if (typeof renderAll === 'function') renderAll();
+    }
+
     if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
         window.PalnauCloudSync.pushLocalToCloud(true);
     }
 
+    if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
+    if (typeof renderClientsView === 'function') renderClientsView();
+    if (typeof renderQuartersView === 'function') renderQuartersView();
+    if (typeof renderERechnungHub === 'function') renderERechnungHub();
+    if (typeof renderAll === 'function') renderAll();
+    updateAllAppStatesAndBadges();
+    updateTrashBadge();
+
+    showToast(`${count} Rechnungen als Admin gelöscht (im Papierkorb archiviert).`);
+};
+
+window.executeAdminClearArchive = function(reason) {
+    const archive = getInvoicesArchive();
+    const invsToClear = archive.filter(inv => (inv.docType || 'rechnung') !== 'angebot');
+    if (invsToClear.length === 0) {
+        showToast("Das Rechnungsarchiv ist bereits leer.");
+        return;
+    }
+
+    const trash = getInvoicesTrash();
+    invsToClear.forEach(inv => {
+        trash.unshift({
+            ...inv,
+            deletedAt: new Date().toISOString(),
+            deletedAtFormatted: new Date().toLocaleString('de-DE'),
+            deletedBy: 'Admin (Andrei Priala)',
+            deletionReason: reason || 'Archiv leeren Admin'
+        });
+        markInvoiceAsDeleted(inv.id, inv.docNumber);
+    });
+    saveInvoicesTrash(trash);
+
+    // Angebote bleiben erhalten
+    const remaining = archive.filter(inv => (inv.docType || 'rechnung') === 'angebot');
+    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(remaining));
+    localStorage.setItem('palnau_workspace_initialized', 'true');
+
+    if (appState) {
+        appState.activeArchiveId = null;
+    }
+    if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
+        window.PalnauCloudSync.pushLocalToCloud(true);
+    }
+    if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
+    if (typeof renderClientsView === 'function') renderClientsView();
+    if (typeof renderQuartersView === 'function') renderQuartersView();
+    if (typeof renderERechnungHub === 'function') renderERechnungHub();
+    if (typeof renderAll === 'function') renderAll();
+    updateAllAppStatesAndBadges();
+    updateTrashBadge();
+
+    showToast(`Alle ${invsToClear.length} Rechnungen gelöscht (im Admin-Papierkorb gesichert).`);
+};
+
+window.deleteClient = function(clientName) {
+    if (!clientName) return;
+    
+    // GOBD-SCHUTZ (§ 147 AO): Rechnungen dürfen niemals gelöscht werden, 
+    // wenn ein Kunde im CRM entfernt wird! Die Belege bleiben vollständig im Archiv erhalten.
     if (appState && appState.client && appState.client.name === clientName) {
         appState.activeArchiveId = null;
     }
+
+    // Kunden aus CRM / Adressbuch-Cache entfernen
+    try {
+        const rawCustom = localStorage.getItem('palnau_custom_clients');
+        if (rawCustom) {
+            let customClients = JSON.parse(rawCustom);
+            if (Array.isArray(customClients)) {
+                customClients = customClients.filter(c => (c.name || c) !== clientName);
+                localStorage.setItem('palnau_custom_clients', JSON.stringify(customClients));
+            }
+        }
+    } catch(e) {}
 
     renderClientsView();
     if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
@@ -2552,39 +3052,140 @@ window.deleteClient = function(clientName) {
     if (typeof renderERechnungHub === 'function') renderERechnungHub();
     if (typeof renderAll === 'function') renderAll();
     updateAllAppStatesAndBadges();
-    showToast(`Kunde "${clientName}" wurde erfolgreich gelöscht.`);
+    showToast(`Kunde "${clientName}" aus Adressbuch entfernt. Sämtliche Rechnungsbelege bleiben gesetzlich geschützt im Archiv.`);
 };
 
 window.clearAllInvoicesArchive = function() {
-    const archive = getInvoicesArchive();
-    if (archive.length === 0) {
-        showToast("Das Rechnungsarchiv ist bereits leer.");
+    promptAdminClearArchive();
+};
+
+window.openAdminTrashModal = function() {
+    const modal = document.getElementById('admin-trash-modal');
+    const container = document.getElementById('admin-trash-list-container');
+    if (!container) return;
+
+    const trash = getInvoicesTrash();
+    updateTrashBadge();
+
+    if (trash.length === 0) {
+        container.innerHTML = `
+            <div style="text-align: center; padding: 40px 20px; background: #ffffff; border-radius: 12px; border: 1.5px dashed #cbd5e1;">
+                <div style="font-size: 2.2rem; margin-bottom: 8px;">✅</div>
+                <h3 style="font-size: 1.05rem; font-weight: 700; color: #1e293b; margin: 0 0 6px;">Der Papierkorb ist leer</h3>
+                <p style="font-size: 0.85rem; color: #64748b; margin: 0;">Alle Rechnungen sind sicher und vollständig im aktiven Belegarchiv gespeichert.</p>
+            </div>
+        `;
+    } else {
+        container.innerHTML = trash.map(inv => `
+            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 12px 16px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.03);">
+                <div>
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <strong style="font-family: monospace; font-size: 0.95rem; color: #0f172a;">${escapeHtml(inv.docNumber || 'Ohne Nummer')}</strong>
+                        <span style="font-size: 0.75rem; color: #64748b; background: #f1f5f9; padding: 2px 6px; border-radius: 4px;">${escapeHtml(inv.docDate || '-')}</span>
+                        <span style="font-size: 0.75rem; color: #b91c1c; font-weight: 700; background: #fee2e2; padding: 2px 6px; border-radius: 4px;">Im Papierkorb</span>
+                    </div>
+                    <div style="font-size: 0.82rem; color: #334155; margin-top: 3px;">
+                        ${escapeHtml((inv.client && inv.client.name) || 'Kunde')} • <strong>${formatCurrency(inv.totalGross || 0)}</strong>
+                    </div>
+                    <div style="font-size: 0.74rem; color: #64748b; margin-top: 2px;">
+                        Gelöscht am: ${escapeHtml(inv.deletedAtFormatted || '-')} durch ${escapeHtml(inv.deletedBy || 'Admin')}${inv.deletionReason ? ` • Grund: <em>${escapeHtml(inv.deletionReason)}</em>` : ''}
+                    </div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <button type="button" class="neu-btn" onclick="restoreInvoiceFromTrash('${inv.id}')" style="padding: 6px 14px; font-size: 0.82rem; background: #ecfdf5; color: #047857; border: 1.5px solid #a7f3d0; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>
+                        <span>Wiederherstellen</span>
+                    </button>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    if (modal) modal.style.display = 'flex';
+};
+
+window.closeAdminTrashModal = function() {
+    const modal = document.getElementById('admin-trash-modal');
+    if (modal) modal.style.display = 'none';
+};
+
+window.restoreInvoiceFromTrash = function(invoiceId) {
+    const trash = getInvoicesTrash();
+    const itemIdx = trash.findIndex(i => String(i.id) === String(invoiceId));
+    if (itemIdx === -1) {
+        showToast("Beleg nicht im Papierkorb gefunden.");
         return;
     }
-    showAppConfirm(
-        `Möchten Sie wirklich ALLE ${archive.length} Belege unwiderruflich aus dem Rechnungsarchiv und Cloud-Speicher aller Geräte löschen?`,
-        () => {
-            archive.forEach(inv => {
-                markInvoiceAsDeleted(inv.id, inv.docNumber);
-            });
-            localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify([]));
-            localStorage.setItem('palnau_workspace_initialized', 'true');
-            if (appState) {
-                appState.activeArchiveId = null;
-            }
-            if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
-                window.PalnauCloudSync.pushLocalToCloud(true);
-            }
-            if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
-            if (typeof renderClientsView === 'function') renderClientsView();
-            if (typeof renderQuartersView === 'function') renderQuartersView();
-            if (typeof renderERechnungHub === 'function') renderERechnungHub();
-            if (typeof renderAll === 'function') renderAll();
-            updateAllAppStatesAndBadges();
-            showToast("Alle Belege wurden erfolgreich gelöscht.");
-        },
-        { title: "Gesamtes Archiv leeren", confirmText: "Alle löschen", btnColor: "#e11d48" }
-    );
+
+    const item = trash[itemIdx];
+    trash.splice(itemIdx, 1);
+    saveInvoicesTrash(trash);
+
+    // Aus Löschregister entfernen
+    unmarkInvoiceAsDeleted(item.id, item.docNumber);
+
+    // Im Archiv wiederherstellen
+    const archive = getInvoicesArchive();
+    const exists = archive.some(i => String(i.id) === String(item.id) || (item.docNumber && i.docNumber === item.docNumber));
+    if (!exists) {
+        const restored = { ...item };
+        delete restored.deletedAt;
+        delete restored.deletedAtFormatted;
+        delete restored.deletedBy;
+        delete restored.deletionReason;
+        archive.unshift(restored);
+        localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(archive));
+    }
+
+    if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
+        window.PalnauCloudSync.pushLocalToCloud(true);
+    }
+
+    if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
+    if (typeof renderClientsView === 'function') renderClientsView();
+    if (typeof renderQuartersView === 'function') renderQuartersView();
+    if (typeof renderERechnungHub === 'function') renderERechnungHub();
+    if (typeof renderAll === 'function') renderAll();
+    updateAllAppStatesAndBadges();
+    openAdminTrashModal();
+
+    showToast(`Rechnung ${item.docNumber || ''} erfolgreich wiederhergestellt!`);
+};
+
+window.restoreAllInvoicesFromTrash = function() {
+    const trash = getInvoicesTrash();
+    if (trash.length === 0) return;
+
+    const archive = getInvoicesArchive();
+    trash.forEach(item => {
+        unmarkInvoiceAsDeleted(item.id, item.docNumber);
+        const exists = archive.some(i => String(i.id) === String(item.id) || (item.docNumber && i.docNumber === item.docNumber));
+        if (!exists) {
+            const restored = { ...item };
+            delete restored.deletedAt;
+            delete restored.deletedAtFormatted;
+            delete restored.deletedBy;
+            delete restored.deletionReason;
+            archive.unshift(restored);
+        }
+    });
+
+    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(archive));
+    saveInvoicesTrash([]);
+
+    if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
+        window.PalnauCloudSync.pushLocalToCloud(true);
+    }
+
+    if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
+    if (typeof renderClientsView === 'function') renderClientsView();
+    if (typeof renderQuartersView === 'function') renderQuartersView();
+    if (typeof renderERechnungHub === 'function') renderERechnungHub();
+    if (typeof renderAll === 'function') renderAll();
+    updateAllAppStatesAndBadges();
+    openAdminTrashModal();
+
+    showToast(`Alle ${trash.length} Belege erfolgreich wiederhergestellt!`);
 };
 
 window.resetCurrentDoc = function() {
@@ -2600,14 +3201,7 @@ window.resetCurrentDoc = function() {
 };
 
 window.deleteCurrentActiveInvoice = function() {
-    if (!appState || !appState.activeArchiveId) {
-        showToast("Dieser Beleg ist noch nicht im Archiv gespeichert.");
-        return;
-    }
-    const archiveId = appState.activeArchiveId;
-    deleteInvoiceFromArchive(archiveId);
-    startCleanState();
-    renderAll();
+    promptAdminDeleteCurrentActiveInvoice();
 };
 
 window.editInvoiceInGenerator = function(invoiceId) {
@@ -2928,13 +3522,10 @@ window.setOverviewPeriodFilter = function(type) {
         populateSubPeriodDropdown(type);
         if (subSelect) {
             subSelect.style.display = 'inline-block';
-            // Pre-select the top non-all option so the view immediately changes
-            if (subSelect.options.length > 1) {
-                overviewFilter.subPeriod = subSelect.options[1].value;
-                subSelect.value = overviewFilter.subPeriod;
-            } else {
-                overviewFilter.subPeriod = 'all';
-            }
+            // Standardmäßig 'all' ("Alle Monate") wählen, damit alle Rechnungen des laufenden Jahres
+            // monatlich strukturiert sichtbar bleiben und niemals Belege ausgeblendet werden
+            overviewFilter.subPeriod = 'all';
+            subSelect.value = 'all';
         }
     }
 
@@ -2957,7 +3548,7 @@ function populateSubPeriodDropdown(type) {
     const sortedYears = Array.from(yearsSet).sort((a, b) => b - a);
 
     if (type === 'monthly') {
-        subSelect.innerHTML = `<option value="all">Alle Monate</option>`;
+        subSelect.innerHTML = `<option value="all">📅 Alle Monate anzeigen</option>`;
         const monthNames = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
         
         // Find all months with invoices or generate months for recent years
@@ -2972,7 +3563,7 @@ function populateSubPeriodDropdown(type) {
         // Always ensure at least current and recent months exist
         sortedYears.forEach(y => {
             if (y === 2026) {
-                [7, 5, 4, 3, 2, 1].forEach(m => monthsSet.add(`${y}-${String(m).padStart(2, '0')}`));
+                [7, 6, 5, 4, 3, 2, 1].forEach(m => monthsSet.add(`${y}-${String(m).padStart(2, '0')}`));
             } else if (y === 2025) {
                 [12, 11, 10].forEach(m => monthsSet.add(`${y}-${String(m).padStart(2, '0')}`));
             }
@@ -2982,11 +3573,10 @@ function populateSubPeriodDropdown(type) {
         sortedMonths.forEach(key => {
             const [y, mStr] = key.split('-');
             const mIdx = parseInt(mStr, 10) - 1;
-            subSelect.innerHTML += `<option value="${key}">${monthNames[mIdx]} ${y}</option>`;
+            subSelect.innerHTML += `<option value="${key}">Nur ${monthNames[mIdx]} ${y}</option>`;
         });
     } else if (type === 'quarter') {
-        subSelect.innerHTML = `<option value="all">Alle Quartale</option>`;
-        // Always generate all 4 quarters for each year so Q1, Q2, Q3, Q4 are always available!
+        subSelect.innerHTML = `<option value="all">📊 Alle Quartale anzeigen</option>`;
         sortedYears.forEach(y => {
             subSelect.innerHTML += `<option value="${y}-Q1">1. Quartal (Q1) / ${y}</option>`;
             subSelect.innerHTML += `<option value="${y}-Q2">2. Quartal (Q2) / ${y}</option>`;
@@ -2994,7 +3584,7 @@ function populateSubPeriodDropdown(type) {
             subSelect.innerHTML += `<option value="${y}-Q4">4. Quartal (Q4) / ${y}</option>`;
         });
     } else if (type === 'yearly') {
-        subSelect.innerHTML = `<option value="all">Alle Jahre</option>`;
+        subSelect.innerHTML = `<option value="all">📆 Alle Jahre anzeigen</option>`;
         sortedYears.forEach(y => {
             subSelect.innerHTML += `<option value="${y}">Jahr ${y}</option>`;
         });
@@ -3004,6 +3594,45 @@ function populateSubPeriodDropdown(type) {
 window.handleSubPeriodChange = function(val) {
     overviewFilter.subPeriod = val;
     renderOverviewInvoices();
+};
+
+window.resetAllOverviewFilters = function() {
+    overviewFilter.periodType = 'all';
+    overviewFilter.subPeriod = 'all';
+    overviewFilter.groupingMode = 'monthly';
+    overviewFilter.status = 'all';
+    overviewFilter.searchTerm = '';
+
+    const searchInput = document.getElementById('overview-search-input');
+    if (searchInput) searchInput.value = '';
+    const searchClear = document.getElementById('overview-search-clear');
+    if (searchClear) searchClear.style.display = 'none';
+
+    const subSelect = document.getElementById('overview-sub-period-select');
+    if (subSelect) {
+        subSelect.value = 'all';
+        subSelect.style.display = 'none';
+    }
+
+    const pills = ['all', 'monthly', 'quarter', 'yearly'];
+    pills.forEach(p => {
+        const btn = document.getElementById(`pill-period-${p}`);
+        if (btn) btn.classList.toggle('active', p === 'all');
+    });
+
+    const modes = ['monthly', 'quarter', 'list'];
+    modes.forEach(m => {
+        const btn = document.getElementById(`pill-mode-${m}`);
+        if (btn) btn.classList.toggle('active', m === 'monthly');
+    });
+
+    const statusBtns = document.querySelectorAll('#overview-status-filter-group .neu-filter-pill');
+    statusBtns.forEach(btn => {
+        btn.classList.toggle('active', btn.id === 'pill-status-all');
+    });
+
+    renderOverviewInvoices();
+    showToast("Filter zurückgesetzt: Alle Monate und Rechnungen werden angezeigt.");
 };
 
 window.setOverviewSort = function(sortBy) {
@@ -3229,7 +3858,7 @@ window.renderOverviewInvoices = function() {
                         <div style="display: flex; align-items: center; gap: 8px;">
                             <strong style="color: #991b1b; font-size: 1.05rem; margin-right: 6px;">${formatCurrency(inv.totalGross)}</strong>
                             <button type="button" class="btn-card-action action-dunning-btn" onclick="openDunningModal('${inv.id}', 2)" style="color: #dc2626; font-weight: 800; border-color: #fca5a5; background: #fff1f2; padding: 6px 12px; font-size: 0.82rem;">
-                                📄 Mahnung erstellen & drucken
+                                📄 Mahnschreiben öffnen & drucken
                             </button>
                             <button type="button" class="btn-card-action" onclick="toggleInvoicePaidStatus('${inv.id}', true)" style="color: #047857; font-weight: 800; border: 1.5px solid #059669; background: #ecfdf5; padding: 6px 14px; font-size: 0.82rem; cursor: pointer; box-shadow: 0 1px 3px rgba(5,150,105,0.15);" title="Zahlung verbuchen und Mahnwesen sofort aufheben">
                                 ✓ Zahlung eingegangen (Bezahlt)
@@ -3246,7 +3875,10 @@ window.renderOverviewInvoices = function() {
                                 Mahnung fällig: ${countDunning} Kunde(n) haben nach weiteren 7 Tagen nicht bezahlt (> 14 Tage überfällig)
                             </div>
                             <div class="dunning-alert-desc">
-                                Das 7-tägige Zahlungsziel sowie eine weitere Woche sind verstrichen. Drucken Sie jetzt direkt das offizielle Mahnschreiben aus oder versenden Sie es per E-Mail:
+                                Das 7-tägige Zahlungsziel sowie eine weitere Woche sind verstrichen. Drucken Sie hier direkt das offizielle Mahnschreiben aus oder versenden Sie es per E-Mail:
+                            </div>
+                            <div style="font-size: 0.74rem; color: #991b1b; margin-top: 3px; font-weight: 600;">
+                                🔒 Hinweis: Die Originalrechnung bleibt unverändert fixiert. Das Mahnschreiben ist ein reines Druckdokument und erstellt niemals eine zweite Rechnung.
                             </div>
                             <div style="margin-top: 6px;">
                                 ${clientList}
@@ -3269,7 +3901,7 @@ window.renderOverviewInvoices = function() {
                         <div style="display: flex; align-items: center; gap: 8px;">
                             <strong style="color: #b45309; font-size: 1.05rem; margin-right: 6px;">${formatCurrency(inv.totalGross)}</strong>
                             <button type="button" class="btn-card-action action-dunning-btn" onclick="openDunningModal('${inv.id}', 1)" style="color: #b45309; font-weight: 800; border-color: #fde68a; background: #fffbeb; padding: 6px 12px; font-size: 0.82rem;">
-                                📄 Zahlungserinnerung drucken
+                                📄 Zahlungserinnerung öffnen & drucken
                             </button>
                             <button type="button" class="btn-card-action" onclick="toggleInvoicePaidStatus('${inv.id}', true)" style="color: #047857; font-weight: 800; border: 1.5px solid #059669; background: #ecfdf5; padding: 6px 14px; font-size: 0.82rem; cursor: pointer; box-shadow: 0 1px 3px rgba(5,150,105,0.15);" title="Zahlung verbuchen & Erinnerung aufheben">
                                 ✓ Zahlung eingegangen (Bezahlt)
@@ -3286,7 +3918,10 @@ window.renderOverviewInvoices = function() {
                                 Zahlungserinnerung fällig: ${countReminder} Rechnung(en) seit über 7 Tagen unbezahlt
                             </div>
                             <div class="dunning-alert-desc">
-                                Das 7-tägige Zahlungsziel ist überschritten. Bitte prüfen Sie den Zahlungseingang oder generieren Sie eine freundliche Zahlungserinnerung:
+                                Das 7-tägige Zahlungsziel ist überschritten. Bitte prüfen Sie den Zahlungseingang oder öffnen Sie das vorgefertigte Erinnerungsschreiben:
+                            </div>
+                            <div style="font-size: 0.74rem; color: #92400e; margin-top: 3px; font-weight: 600;">
+                                🔒 Hinweis: Die Originalrechnung bleibt unverändert fixiert. Die Zahlungserinnerung ist ein reines Druckdokument und erstellt niemals eine zweite Rechnung.
                             </div>
                             <div style="margin-top: 6px;">
                                 ${clientList}
@@ -3406,9 +4041,14 @@ window.renderOverviewInvoices = function() {
                 </div>
                 <h3 style="color: #1e293b; font-size: 1.15rem; font-weight: 700; margin-bottom: 6px;">Keine Rechnungen gefunden</h3>
                 <p style="color: #64748b; font-size: 0.88rem; margin-bottom: 18px;">Für den gewählten Zeitraum, Suchbegriff oder Status-Filter liegen keine Belege vor.</p>
-                <button type="button" class="btn-overview-action btn-create-invoice" onclick="createNewInvoiceInGenerator()">
-                    Jetzt erste Rechnung schreiben
-                </button>
+                <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+                    <button type="button" class="neu-btn" onclick="resetAllOverviewFilters()" style="padding: 9px 18px; font-weight: 700; color: #0284c7; background: #f0f9ff; border: 1.5px solid #bae6fd; cursor: pointer;">
+                        🔄 Filter zurücksetzen (Alle Belege anzeigen)
+                    </button>
+                    <button type="button" class="btn-overview-action btn-create-invoice" onclick="createNewInvoiceInGenerator()">
+                        Jetzt erste Rechnung schreiben
+                    </button>
+                </div>
             </div>
         `;
         return;
@@ -3493,10 +4133,31 @@ window.renderOverviewInvoices = function() {
                     <button type="button" class="btn-card-action" onclick="downloadInvoicePdfDirect('${inv.id}')" title="PDF Beleg herunterladen">
                         PDF
                     </button>
-                    <button type="button" class="btn-card-action btn-action-delete" onclick="deleteInvoiceFromArchive('${inv.id}')" title="Rechnung dauerhaft löschen">
-                        Löschen
+                    <button type="button" class="btn-card-action btn-action-delete" onclick="promptAdminDeleteInvoice('${inv.id}')" title="Rechnung nur mit Admin-Passwort löschbar (GoBD-Schutz)" style="color: #94a3b8; border: 1px dashed #cbd5e1; background: #f8fafc; font-size: 0.78rem; display: inline-flex; align-items: center; gap: 4px;">
+                        <span>🔒 Löschen (Admin)</span>
                     </button>
                 </div>
+            </div>
+        `;
+    }
+
+    let filterBannerHtml = "";
+    if (overviewFilter.periodType !== 'all' && overviewFilter.subPeriod !== 'all') {
+        const monthNames = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+        let periodDesc = overviewFilter.subPeriod;
+        if (overviewFilter.periodType === 'monthly' && overviewFilter.subPeriod.includes('-')) {
+            const [y, m] = overviewFilter.subPeriod.split('-');
+            const mIdx = parseInt(m, 10) - 1;
+            if (monthNames[mIdx]) periodDesc = `${monthNames[mIdx]} ${y}`;
+        }
+        filterBannerHtml = `
+            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 16px; background: #eff6ff; border: 1.5px solid #bfdbfe; border-radius: 8px; margin-bottom: 14px;">
+                <div style="font-size: 0.85rem; color: #1e40af; font-weight: 600;">
+                    🔍 <strong>Zeitraum-Filter aktiv:</strong> Es werden nur Belege für <strong>${escapeHtml(periodDesc)}</strong> angezeigt (${archive.length} Rechnung${archive.length === 1 ? '' : 'en'}).
+                </div>
+                <button type="button" class="neu-btn" onclick="resetAllOverviewFilters()" style="padding: 5px 12px; font-size: 0.8rem; background: #ffffff; color: #1d4ed8; border: 1px solid #bfdbfe; font-weight: 700; cursor: pointer;">
+                    ✕ Alle Monate anzeigen
+                </button>
             </div>
         `;
     }
@@ -3563,7 +4224,7 @@ window.renderOverviewInvoices = function() {
                 </div>
             `;
         });
-        listContainer.innerHTML = html;
+        listContainer.innerHTML = filterBannerHtml + html;
     } else if (overviewFilter.groupingMode === 'quarter') {
         const quarterGroups = new Map();
         archive.forEach(inv => {
@@ -3624,9 +4285,9 @@ window.renderOverviewInvoices = function() {
                 </div>
             `;
         });
-        listContainer.innerHTML = html;
+        listContainer.innerHTML = filterBannerHtml + html;
     } else {
-        listContainer.innerHTML = archive.map(renderSingleInvoiceCard).join('');
+        listContainer.innerHTML = filterBannerHtml + archive.map(renderSingleInvoiceCard).join('');
     }
 
     if (typeof updateOverviewSelectedState === 'function') updateOverviewSelectedState();
@@ -4507,43 +5168,7 @@ window.exportInvoicesToZipArchive = async function(invoices, archiveTitle, archi
 };
 
 window.deleteSelectedOverviewInvoices = function() {
-    const checkboxes = document.querySelectorAll('.overview-invoice-chk:checked');
-    if (checkboxes.length === 0) {
-        showToast("Keine Belege ausgewählt.");
-        return;
-    }
-
-    const idsToDelete = Array.from(checkboxes).map(cb => cb.value).filter(Boolean);
-    const count = idsToDelete.length;
-
-    const archive = getInvoicesArchive();
-    idsToDelete.forEach(id => {
-        const inv = archive.find(i => String(i.id) === String(id));
-        markInvoiceAsDeleted(id, inv ? inv.docNumber : null);
-    });
-
-    const updated = archive.filter(inv => !idsToDelete.includes(String(inv.id)));
-    localStorage.setItem(ARCHIVE_STORAGE_KEY, JSON.stringify(updated));
-    localStorage.setItem('palnau_workspace_initialized', 'true');
-
-    if (appState && idsToDelete.includes(String(appState.activeArchiveId))) {
-        appState.activeArchiveId = null;
-        if (typeof closeAppConfirm === 'function') closeAppConfirm();
-        startCleanState();
-        if (typeof renderAll === 'function') renderAll();
-    }
-
-    if (window.PalnauCloudSync && typeof window.PalnauCloudSync.pushLocalToCloud === 'function') {
-        window.PalnauCloudSync.pushLocalToCloud(true);
-    }
-
-    if (typeof renderOverviewInvoices === 'function') renderOverviewInvoices();
-    if (typeof renderClientsView === 'function') renderClientsView();
-    if (typeof renderQuartersView === 'function') renderQuartersView();
-    if (typeof renderERechnungHub === 'function') renderERechnungHub();
-    updateAllAppStatesAndBadges();
-
-    showToast(`${count} Belege erfolgreich gelöscht.`);
+    promptAdminDeleteSelectedInvoices();
 };
 
 // ==========================================================================
@@ -5427,12 +6052,13 @@ window.downloadCurrentXRechnungXml = function() {
 
 window.downloadInvoicePdfDirect = function(invoiceId) {
     const archive = getInvoicesArchive();
-    const invoice = archive.find(inv => inv.id === invoiceId);
+    const invoice = archive.find(inv => String(inv.id) === String(invoiceId) || inv.docNumber === invoiceId);
     if (!invoice) return;
 
-    // Temporarily set as active and export
+    // Temporarily populate clean document and export WITHOUT saving/duplicating archive
     const previousState = JSON.parse(JSON.stringify(appState));
 
+    appState.activeArchiveId = invoice.id;
     appState.docType = invoice.docType || "rechnung";
     appState.docNumber = invoice.docNumber;
     appState.docDate = invoice.docDate;
@@ -5446,11 +6072,43 @@ window.downloadInvoicePdfDirect = function(invoiceId) {
     appState.notesText = invoice.notesText || "";
 
     renderCleanDocument();
-    exportToPdf();
 
-    // Restore editor appState
-    appState = previousState;
-    renderCleanDocument();
+    const cleanElement = document.getElementById('clean-pdf-document');
+    if (!cleanElement) {
+        appState = previousState;
+        renderCleanDocument();
+        return;
+    }
+
+    const filename = `${invoice.docNumber || 'Beleg'}_Palnau_Gartenbau.pdf`;
+    showToast(`PDF für ${invoice.docNumber} wird generiert...`);
+    cleanElement.style.display = 'flex';
+
+    if (typeof html2pdf === 'function') {
+        const opt = {
+            margin: [0, 0, 0, 0],
+            filename: filename,
+            image: { type: 'jpeg', quality: 0.98 },
+            html2canvas: { scale: 2, useCORS: true, letterRendering: true, logging: false },
+            jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+            pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
+        };
+        html2pdf().set(opt).from(cleanElement).save().then(() => {
+            showToast(`PDF ${filename} erfolgreich heruntergeladen ✓`);
+        }).catch(err => {
+            console.error("PDF generation fallback:", err);
+            window.print();
+        }).finally(() => {
+            cleanElement.style.display = 'none';
+            appState = previousState;
+            renderCleanDocument();
+        });
+    } else {
+        window.print();
+        cleanElement.style.display = 'none';
+        appState = previousState;
+        renderCleanDocument();
+    }
 };
 
 // ==========================================================================
@@ -6155,8 +6813,8 @@ window.renderClientsView = function() {
                                 <button type="button" class="crm-action-btn" style="padding: 3px 8px; font-size: 0.7rem;" onclick="downloadInvoicePdfDirect('${inv.id}')" title="PDF Beleg drucken / herunterladen">
                                     PDF
                                 </button>
-                                <button type="button" class="crm-action-btn" style="padding: 3px 8px; font-size: 0.7rem; color: #dc2626;" onclick="deleteInvoiceFromArchive('${inv.id}')" title="Rechnung dauerhaft löschen">
-                                    Löschen
+                                <button type="button" class="crm-action-btn" style="padding: 3px 8px; font-size: 0.7rem; color: #94a3b8;" onclick="promptAdminDeleteInvoice('${inv.id}')" title="Rechnung nur mit Admin-Passwort löschbar">
+                                    🔒 Löschen (Admin)
                                 </button>
                             </div>
                         </td>
