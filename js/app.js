@@ -33,7 +33,7 @@ if (typeof window.isCompanyClient !== 'function' && typeof isCompanyClient !== '
 
 // Application State
 let appState = {
-    docType: "rechnung", // "rechnung" | "angebot"
+    docType: "rechnung", // "rechnung" | "angebot" | "gutschrift"
     docNumber: generateDocNumber("rechnung"),
     docDate: formatDateForGermanDisplay(new Date()),
     servicePeriod: getCurrentMonthGerman(),
@@ -64,10 +64,23 @@ let appState = {
 let modalActiveCategory = "all";
 let modalSearchTerm = "";
 
+function isCreditNoteDoc(doc) {
+    if (!doc) return false;
+    const num = String(doc.docNumber || doc.id || '').trim().toUpperCase();
+    return doc.docType === 'gutschrift' || num.startsWith('GS-');
+}
+window.isCreditNoteDoc = isCreditNoteDoc;
+
+function getDocFinancialSign(doc) {
+    return isCreditNoteDoc(doc) ? -1 : 1;
+}
+window.getDocFinancialSign = getDocFinancialSign;
+
 // Helpers & Steuerrechtlich konforme, fortlaufende Nummernvergabe (§ 14 UStG / GoBD)
 function getNextConsecutiveDocNumber(type = "rechnung", targetYear = null) {
     const isQuote = (type === "angebot");
-    const prefix = isQuote ? "ANG" : "RE";
+    const isCredit = (type === "gutschrift");
+    const prefix = isQuote ? "ANG" : (isCredit ? "GS" : "RE");
 
     // 1. Zieljahr ermitteln
     let yr = targetYear;
@@ -90,9 +103,12 @@ function getNextConsecutiveDocNumber(type = "rechnung", targetYear = null) {
     // 2. Basiszahlen nach Vorgabe der Steuerkanzlei Palnau Gartenbau GmbH:
     // Für 2026 soll die Rechnungsreihe nun lückenlos und fortlaufend bei RE-2026-168 beginnen!
     // Basiswert ist daher 167 (so dass die nächste Rechnung genau 168 ergibt).
+    // Gutschriften erhalten einen eigenen fortlaufenden Nummernkreis GS-YYYY-0001+
     let baselineMax = 0;
     if (isQuote) {
         baselineMax = (yr === 2026) ? 318 : (yr === 2025 ? 200 : 300);
+    } else if (isCredit) {
+        baselineMax = 0;
     } else {
         baselineMax = (yr === 2026) ? 167 : (yr === 2025 ? 988 : 100);
     }
@@ -111,16 +127,18 @@ function getNextConsecutiveDocNumber(type = "rechnung", targetYear = null) {
     if (isQuote && typeof SEED_QUOTES_ARCHIVE !== 'undefined' && Array.isArray(SEED_QUOTES_ARCHIVE)) {
         allDocs = allDocs.concat(SEED_QUOTES_ARCHIVE);
     }
-    if (!isQuote && yr !== 2026 && typeof SEED_INVOICES_ARCHIVE !== 'undefined' && Array.isArray(SEED_INVOICES_ARCHIVE)) {
+    if (!isQuote && !isCredit && yr !== 2026 && typeof SEED_INVOICES_ARCHIVE !== 'undefined' && Array.isArray(SEED_INVOICES_ARCHIVE)) {
         allDocs = allDocs.concat(SEED_INVOICES_ARCHIVE);
     }
 
     // 4. Sequenz-Tracker im LocalStorage prüfen (Schutz gegen Lücken oder gelöschte Belege)
-    const trackerKey = isQuote ? `palnau_last_quote_seq_${yr}` : `palnau_last_invoice_seq_${yr}`;
+    const trackerKey = isQuote
+        ? `palnau_last_quote_seq_${yr}`
+        : (isCredit ? `palnau_last_credit_seq_${yr}` : `palnau_last_invoice_seq_${yr}`);
     try {
         const storedSeq = parseInt(localStorage.getItem(trackerKey) || '0', 10);
         if (!isNaN(storedSeq)) {
-            if (!isQuote && yr === 2026) {
+            if (!isQuote && !isCredit && yr === 2026) {
                 // Für 2026 nur Sequenzen der aktiven Steuerkanzlei-Reihe ab 168 berücksichtigen (alte Testwerte >= 1000 ignorieren)
                 if (storedSeq >= 168 && storedSeq < 1000) {
                     if (storedSeq > maxNum) maxNum = storedSeq;
@@ -135,16 +153,22 @@ function getNextConsecutiveDocNumber(type = "rechnung", targetYear = null) {
     const regex = new RegExp(`^${prefix}-${yr}-(\\d+)`, 'i');
     allDocs.forEach(doc => {
         if (!doc) return;
-        const docType = doc.docType || (String(doc.docNumber || doc.id).startsWith('ANG-') ? 'angebot' : 'rechnung');
+        const rawDocNum = String(doc.docNumber || doc.id || '').toUpperCase();
+        const docType = doc.docType || (rawDocNum.startsWith('ANG-') ? 'angebot' : (rawDocNum.startsWith('GS-') ? 'gutschrift' : 'rechnung'));
         if (isQuote && docType !== 'angebot') return;
-        if (!isQuote && docType === 'angebot') return;
+        if (isCredit && docType !== 'gutschrift') return;
+        if (!isQuote && !isCredit && (docType === 'angebot' || docType === 'gutschrift')) return;
 
         const docNum = String(doc.docNumber || doc.id || '');
         const match = docNum.match(regex);
         if (match && match[1]) {
             const numPart = parseInt(match[1], 10);
             if (!isNaN(numPart)) {
-                if (!isQuote) {
+                if (isCredit) {
+                    if (numPart > maxNum && numPart < 100000) {
+                        maxNum = numPart;
+                    }
+                } else if (!isQuote) {
                     if (yr === 2026) {
                         // Steuerkanzlei-Reihe 2026: Fortlaufend ab 168 (168, 169, 170...)
                         // Alte Belege im 1000er Bereich (z.B. 1025-1069) blockieren die 168er-Reihe nicht
@@ -165,15 +189,19 @@ function getNextConsecutiveDocNumber(type = "rechnung", targetYear = null) {
 
     const nextSeq = maxNum + 1;
     // Formatierung: Für 2026-Rechnungen exakt wie vom Nutzer und der Steuerkanzlei vorgegeben: RE-2026-168, RE-2026-169 etc.
-    const seqStr = (!isQuote && yr === 2026) ? String(nextSeq) : (nextSeq >= 1000 ? String(nextSeq) : String(nextSeq).padStart(4, '0'));
+    const seqStr = (!isQuote && !isCredit && yr === 2026)
+        ? String(nextSeq)
+        : (nextSeq >= 1000 ? String(nextSeq) : String(nextSeq).padStart(4, '0'));
     const formatted = `${prefix}-${yr}-${seqStr}`;
     return formatted;
 }
 
 function persistLastDocNumberSequence(type, docNumber) {
     if (!docNumber) return;
-    const isQuote = (type === 'angebot') || String(docNumber).startsWith('ANG-');
-    const prefix = isQuote ? 'ANG' : 'RE';
+    const rawNum = String(docNumber).toUpperCase();
+    const isQuote = (type === 'angebot') || rawNum.startsWith('ANG-');
+    const isCredit = (type === 'gutschrift') || rawNum.startsWith('GS-');
+    const prefix = isQuote ? 'ANG' : (isCredit ? 'GS' : 'RE');
     const regex = new RegExp(`^${prefix}-(\\d{4})-(\\d+)`, 'i');
     const match = String(docNumber).match(regex);
     if (match && match[1] && match[2]) {
@@ -181,13 +209,15 @@ function persistLastDocNumberSequence(type, docNumber) {
         const seq = parseInt(match[2], 10);
         if (!isNaN(yr) && !isNaN(seq)) {
             // Alte 1000er-Testwerte für 2026 ignorieren
-            if (!isQuote && yr === 2026 && seq >= 1000) {
+            if (!isQuote && !isCredit && yr === 2026 && seq >= 1000) {
                 return;
             }
-            const trackerKey = isQuote ? `palnau_last_quote_seq_${yr}` : `palnau_last_invoice_seq_${yr}`;
+            const trackerKey = isQuote
+                ? `palnau_last_quote_seq_${yr}`
+                : (isCredit ? `palnau_last_credit_seq_${yr}` : `palnau_last_invoice_seq_${yr}`);
             try {
                 const current = parseInt(localStorage.getItem(trackerKey) || '0', 10);
-                if (isNaN(current) || current >= 1000 || seq > current) {
+                if (isNaN(current) || (!isCredit && current >= 1000) || seq > current) {
                     localStorage.setItem(trackerKey, String(seq));
                 }
             } catch (e) {}
@@ -424,7 +454,7 @@ function initApp() {
                     }
                 ];
             }
-            // Falls ein ungebuchter Neuentwurf (ohne Archiv-ID) vorliegt, sicherstellen, dass er eine fortlaufende Rechnungsnummer besitzt
+            // Falls ein ungebuchter Neuentwurf (ohne Archiv-ID) vorliegt, sicherstellen, dass er eine fortlaufende Belegnummer besitzt
             if (!appState.activeArchiveId && appState.docType === 'rechnung') {
                 // Alte Test-Sequenzen >= 1000 aus vorherigen Sitzungen bereinigen
                 try {
@@ -439,6 +469,16 @@ function initApp() {
                 if (!isInArchive) {
                     const nextNum = getNextConsecutiveDocNumber('rechnung');
                     if (!appState.docNumber || !appState.docNumber.startsWith('RE-') || appState.docNumber.startsWith('RE-2026-10') || appState.docNumber !== nextNum) {
+                        appState.docNumber = nextNum;
+                        saveState();
+                    }
+                }
+            } else if (!appState.activeArchiveId && appState.docType === 'gutschrift') {
+                const archive = (typeof getInvoicesArchive === 'function') ? getInvoicesArchive() : [];
+                const isInArchive = archive.some(i => i.docNumber === appState.docNumber);
+                if (!isInArchive) {
+                    const nextNum = getNextConsecutiveDocNumber('gutschrift');
+                    if (!appState.docNumber || !appState.docNumber.startsWith('GS-') || appState.docNumber !== nextNum) {
                         appState.docNumber = nextNum;
                         saveState();
                     }
@@ -505,7 +545,7 @@ function saveState() {
     localStorage.setItem('palnau_neu_studio_state', JSON.stringify(appState));
 }
 
-// Mode Switcher (Rechnung / Angebot)
+// Mode Switcher (Rechnung / Angebot / Gutschrift)
 function setDocType(type) {
     if (appState.docType === type) return;
     const oldType = appState.docType;
@@ -513,15 +553,27 @@ function setDocType(type) {
     appState.docType = type;
 
     if (type === "angebot") {
-        if (!appState.docNumber || !appState.docNumber.startsWith('ANG-') || oldType === 'rechnung') {
+        if (oldArchiveId) {
+            appState.activeArchiveId = null;
+        }
+        if (!appState.docNumber || !appState.docNumber.startsWith('ANG-') || oldType !== 'angebot') {
             appState.docNumber = getNextConsecutiveDocNumber("angebot");
         }
         appState.notesText = "Wir freuen uns über Ihr Interesse. Dieses Angebot ist freibleibend und 30 Tage ab Ausstellungsdatum gültig.";
+    } else if (type === "gutschrift") {
+        // Bestehenden Beleg (z. B. geöffnete Rechnung/Angebot) niemals überschreiben
+        if (oldArchiveId) {
+            appState.activeArchiveId = null;
+        }
+        if (!appState.docNumber || !appState.docNumber.startsWith('GS-') || oldType !== 'gutschrift') {
+            appState.docNumber = getNextConsecutiveDocNumber("gutschrift");
+        }
+        appState.notesText = "Der oben genannte Gutschriftsbetrag wird innerhalb von 7 Tagen auf Ihr angegebenes Konto erstattet bzw. mit bestehenden Forderungen verrechnet.";
     } else {
         // Steuerrechtlich konform (§ 14 UStG / GoBD):
         // Jede Rechnung MUSS eine eigenständige, fortlaufende Rechnungsnummer erhalten!
-        // Niemals einfach ANG- durch RE- ersetzen.
-        if (oldType === 'angebot' || !appState.docNumber || !appState.docNumber.startsWith('RE-')) {
+        // Niemals einfach ANG- oder GS- durch RE- ersetzen.
+        if (oldType === 'angebot' || oldType === 'gutschrift' || !appState.docNumber || !appState.docNumber.startsWith('RE-')) {
             appState.docNumber = getNextConsecutiveDocNumber("rechnung");
         }
         persistLastDocNumberSequence('rechnung', appState.docNumber);
@@ -541,12 +593,15 @@ function setDocType(type) {
                 console.warn("Could not clean old quote on type switch:", e);
             }
             appState.activeArchiveId = null;
+        } else if (oldType === 'gutschrift' && oldArchiveId) {
+            appState.activeArchiveId = null;
         }
     }
 
     renderAll();
     saveState();
-    showToast(`Umschaltung: ${type === 'angebot' ? 'Angebot' : 'Rechnung'} (${appState.docNumber})`);
+    const typeLabel = type === 'angebot' ? 'Angebot' : (type === 'gutschrift' ? 'Gutschrift' : 'Rechnung');
+    showToast(`Umschaltung: ${typeLabel} (${appState.docNumber})`);
 }
 
 // Quick Notes Preset Helper (Exposed globally)
@@ -561,12 +616,14 @@ window.setNotesPreset = function(preset) {
         appState.notesText = "Zahlbar innerhalb von 7 Tagen mit 2% Skonto oder innerhalb von 14 Tagen rein netto auf das unten genannte Bankkonto.";
     } else if (preset === 'bar') {
         appState.notesText = "Betrag dankend bar erhalten bei Fertigstellung und Abnahme der Arbeiten.";
+    } else if (preset === 'gutschrift') {
+        appState.notesText = "Der oben genannte Gutschriftsbetrag wird innerhalb von 7 Tagen auf Ihr angegebenes Konto erstattet bzw. mit bestehenden Forderungen verrechnet.";
     }
     const notesInput = document.getElementById('doc-notes-input');
     if (notesInput) notesInput.value = appState.notesText;
     renderCleanDocument();
     saveState();
-    showToast("Zahlungshinweis aktualisiert (7 Tage Zahlungsziel)");
+    showToast("Textbaustein aktualisiert");
 };
 
 // Item Table & Catalog Management
@@ -1099,12 +1156,15 @@ function calculateWageCosts(items, taxRate, customNetWage) {
 function updateTotals() {
     const totals = calculateTotals();
     const isQuote = appState.docType === "angebot";
+    const isCredit = appState.docType === "gutschrift";
     const clientType = appState.clientType || "privat";
 
     document.getElementById('doc-net-total').textContent = formatCurrency(totals.netTotal);
     document.getElementById('doc-tax-label').textContent = `Umsatzsteuer ${appState.taxRate}%:`;
     document.getElementById('doc-tax-amount').textContent = formatCurrency(totals.taxAmount);
-    document.getElementById('doc-gross-label').textContent = isQuote ? "Angebotsbetrag:" : "Rechnungsbetrag:";
+    document.getElementById('doc-gross-label').textContent = isQuote
+        ? "Angebotsbetrag:"
+        : (isCredit ? "Gutschriftsbetrag:" : "Rechnungsbetrag:");
     document.getElementById('doc-gross-total').textContent = formatCurrency(totals.grossTotal);
 
     // Firmenkunden Lohnkosten-Satz auf dem interaktiven Bogen (unterhalb der totalen Berechnung)
@@ -1112,7 +1172,7 @@ function updateTotals() {
     const firmaClauseText = document.getElementById('doc-firma-wage-clause-text');
     const isCompany = clientType === 'firma' || (typeof isCompanyClient === 'function' && isCompanyClient(appState.client, clientType));
     if (firmaClauseBox && firmaClauseText) {
-        if (!isQuote && isCompany) {
+        if (!isQuote && !isCredit && isCompany) {
             const wageCalc = calculateWageCosts(appState.items, appState.taxRate, appState.customWageNet);
             firmaClauseText.textContent = `Im Rechnungsbetrag enthaltene Lohnkosten netto von ${formatCurrency(wageCalc.wageNet)} zuzüglich ${wageCalc.taxRate} % Mehrwertsteuer (${formatCurrency(wageCalc.wageTax)}), Lohnkosten brutto ${formatCurrency(wageCalc.wageGross)}.`;
             firmaClauseBox.style.display = 'block';
@@ -1131,12 +1191,13 @@ function updateTotals() {
 // Sidebar Widget für Firmenkunden-Lohnkosten aktualisieren
 function updateFirmaWageSidebar() {
     const isQuote = appState.docType === "angebot";
+    const isCredit = appState.docType === "gutschrift";
     const clientType = appState.clientType || "privat";
     const isCompany = clientType === 'firma' || (typeof isCompanyClient === 'function' && isCompanyClient(appState.client, clientType));
     const container = document.getElementById('firma-wage-settings');
     if (!container) return;
 
-    if (!isQuote && isCompany) {
+    if (!isQuote && !isCredit && isCompany) {
         container.style.display = 'block';
         const wageCalc = calculateWageCosts(appState.items, appState.taxRate, appState.customWageNet);
         const input = document.getElementById('doc-wage-net-input');
@@ -1253,26 +1314,39 @@ function updateSmartDock() {
 
 // Master Render All Document Fields
 function renderAll() {
-    const isQuote = appState.docType === "angebot";
+    const docType = appState.docType || "rechnung";
+    const isQuote = docType === "angebot";
+    const isCredit = docType === "gutschrift";
+    const isInvoice = !isQuote && !isCredit;
     const clientType = appState.clientType || "privat";
 
     // Mode Buttons in Neumorphic Switcher
     const btnRechnung = document.getElementById('btn-mode-rechnung');
     const btnAngebot = document.getElementById('btn-mode-angebot');
+    const btnGutschrift = document.getElementById('btn-mode-gutschrift');
     const btnRechnungTop = document.getElementById('btn-mode-rechnung-top');
     const btnAngebotTop = document.getElementById('btn-mode-angebot-top');
+    const btnGutschriftTop = document.getElementById('btn-mode-gutschrift-top');
     
     if (btnRechnung && btnAngebot) {
-        btnRechnung.classList.toggle('active', !isQuote);
-        btnRechnung.classList.toggle('invoice-active', !isQuote);
+        btnRechnung.classList.toggle('active', isInvoice);
+        btnRechnung.classList.toggle('invoice-active', isInvoice);
         btnAngebot.classList.toggle('active', isQuote);
         btnAngebot.classList.toggle('quote-active', isQuote);
+        if (btnGutschrift) {
+            btnGutschrift.classList.toggle('active', isCredit);
+            btnGutschrift.classList.toggle('credit-active', isCredit);
+        }
     }
     if (btnRechnungTop && btnAngebotTop) {
-        btnRechnungTop.classList.toggle('active', !isQuote);
-        btnRechnungTop.classList.toggle('invoice-active', !isQuote);
+        btnRechnungTop.classList.toggle('active', isInvoice);
+        btnRechnungTop.classList.toggle('invoice-active', isInvoice);
         btnAngebotTop.classList.toggle('active', isQuote);
         btnAngebotTop.classList.toggle('quote-active', isQuote);
+        if (btnGutschriftTop) {
+            btnGutschriftTop.classList.toggle('active', isCredit);
+            btnGutschriftTop.classList.toggle('credit-active', isCredit);
+        }
     }
 
     // Generator header convert button: Visible when in Angebot mode
@@ -1284,13 +1358,15 @@ function renderAll() {
     const genBadge = document.getElementById('gen-active-status-badge');
     if (genBadge) {
         if (appState.activeArchiveId) {
-            genBadge.textContent = `Bearbeiten: ${appState.docNumber}`;
-            genBadge.style.borderColor = '#38bdf8';
-            genBadge.style.color = '#0284c7';
+            genBadge.textContent = `Bearbeite: ${appState.docNumber}`;
+            genBadge.style.borderColor = isCredit ? '#8b5cf6' : '#38bdf8';
+            genBadge.style.color = isCredit ? '#6d28d9' : '#0284c7';
         } else {
-            genBadge.textContent = isQuote ? "Modus: Angebot" : "Modus: Rechnung";
-            genBadge.style.borderColor = '';
-            genBadge.style.color = '';
+            genBadge.textContent = isQuote
+                ? "Modus: Angebot"
+                : (isCredit ? "Modus: Gutschrift" : "Modus: Rechnung");
+            genBadge.style.borderColor = isCredit ? '#c4b5fd' : '';
+            genBadge.style.color = isCredit ? '#6d28d9' : '';
         }
     }
 
@@ -1351,43 +1427,57 @@ function renderAll() {
 
     // Meta Details
     const numLabel = document.getElementById('doc-number-label');
-    if (numLabel) numLabel.textContent = isQuote ? "Angebot Nr.:" : "Rechnung Nr.:";
+    if (numLabel) {
+        numLabel.textContent = isQuote ? "Angebot Nr.:" : (isCredit ? "Gutschrift Nr.:" : "Rechnung Nr.:");
+    }
     const metaNum = document.getElementById('doc-meta-number');
     if (metaNum) metaNum.value = appState.docNumber || "";
     const metaDate = document.getElementById('doc-meta-date');
     if (metaDate) metaDate.value = appState.docDate || "";
     const periodLabel = document.getElementById('doc-period-label');
-    if (periodLabel) periodLabel.textContent = isQuote ? "Gültig bis / Zeitraum:" : "Leistungszeitraum:";
+    if (periodLabel) {
+        periodLabel.textContent = isQuote
+            ? "Gültig bis / Zeitraum:"
+            : (isCredit ? "Bezug / Zeitraum:" : "Leistungszeitraum:");
+    }
     const metaPeriod = document.getElementById('doc-meta-period');
-    if (metaPeriod) metaPeriod.value = appState.servicePeriod || "";
+    if (metaPeriod) {
+        metaPeriod.value = appState.servicePeriod || "";
+        metaPeriod.placeholder = isCredit ? "z. B. zu RE-2026-168" : "z. B. September 2026";
+    }
     const metaTax = document.getElementById('doc-meta-taxrate');
     if (metaTax) metaTax.value = appState.taxRate !== undefined ? appState.taxRate : 19;
 
     // Document Title
     const mainTitle = document.getElementById('doc-main-title');
-    if (mainTitle) mainTitle.textContent = isQuote ? "ANGEBOT" : "RECHNUNG";
+    if (mainTitle) {
+        mainTitle.textContent = isQuote ? "ANGEBOT" : (isCredit ? "GUTSCHRIFT" : "RECHNUNG");
+        mainTitle.style.color = isCredit ? "#5b21b6" : "";
+    }
 
     // Mobile Doc Badge
     const mobileDocBadge = document.getElementById('mobile-doc-badge');
     if (mobileDocBadge) {
-        mobileDocBadge.textContent = isQuote ? "ANGEBOT" : "RECHNUNG";
+        mobileDocBadge.textContent = isQuote ? "ANGEBOT" : (isCredit ? "GUTSCHRIFT" : "RECHNUNG");
         mobileDocBadge.classList.toggle('quote-mode', isQuote);
+        mobileDocBadge.classList.toggle('credit-mode', isCredit);
     }
 
     // Statutory Retention Notice (displayed on Invoices when client is Privatperson)
     const retentionBox = document.getElementById('doc-retention-notice');
     if (retentionBox) {
-        retentionBox.style.display = (!isQuote && !isCompany) ? 'block' : 'none';
+        retentionBox.style.display = (isInvoice && !isCompany) ? 'block' : 'none';
     }
 
     // Senior Bank Box Reference & Footer Bank Reference
+    const fallbackRef = isQuote ? 'ANG-2026-XXXX' : (isCredit ? 'GS-2026-XXXX' : 'RE-2026-XXXX');
     const footerBankDocNum = document.getElementById('footer-bank-doc-number');
     if (footerBankDocNum) {
-        footerBankDocNum.textContent = appState.docNumber || (isQuote ? 'ANG-2026-XXXX' : 'RE-2026-XXXX');
+        footerBankDocNum.textContent = appState.docNumber || fallbackRef;
     }
     const seniorBankRef = document.getElementById('senior-bank-reference');
     if (seniorBankRef) {
-        seniorBankRef.textContent = appState.docNumber || (isQuote ? 'ANG-2026-XXXX' : 'RE-2026-XXXX');
+        seniorBankRef.textContent = appState.docNumber || fallbackRef;
     }
 
     // Notes
@@ -1409,7 +1499,10 @@ function renderCleanDocument() {
     const cleanContainer = document.getElementById('clean-pdf-document');
     if (!cleanContainer) return;
 
-    const isQuote = appState.docType === "angebot";
+    const docType = appState.docType || "rechnung";
+    const isQuote = docType === "angebot";
+    const isCredit = docType === "gutschrift";
+    const isInvoice = !isQuote && !isCredit;
     const clientType = appState.clientType || "privat";
     const totals = calculateTotals();
 
@@ -1450,7 +1543,7 @@ function renderCleanDocument() {
 
     // Statutory retention notice (Required by law for Invoices when client is a Private Person)
     let retentionNoticeHtml = "";
-    if (!isQuote && !isCompany) {
+    if (isInvoice && !isCompany) {
         retentionNoticeHtml = `
             <div style="margin-top: 14px; padding: 10px 14px; background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 6px; font-size: 12.5px; line-height: 1.45; color: #1e293b;">
                 <strong>Gesetzliche Aufbewahrungspflicht für Privatpersonen:</strong><br>
@@ -1461,7 +1554,7 @@ function renderCleanDocument() {
 
     // Firmenkunden Lohnkosten-Satz (bei Rechnungen für Firmenkunden direkt unter der totalen Euro-Berechnung)
     let firmaWageNoticeHtml = "";
-    if (!isQuote && isCompany) {
+    if (isInvoice && isCompany) {
         const wageCalc = calculateWageCosts(appState.items, appState.taxRate, appState.customWageNet);
         firmaWageNoticeHtml = `
             <div class="clean-firma-wage-notice">
@@ -1469,6 +1562,11 @@ function renderCleanDocument() {
             </div>
         `;
     }
+
+    const cleanDocNumLabel = isQuote ? 'Angebot Nr.:' : (isCredit ? 'Gutschrift Nr.:' : 'Rechnung Nr.:');
+    const cleanPeriodLabel = isQuote ? 'Gültig bis:' : (isCredit ? 'Bezug / Zeitraum:' : 'Leistungszeitraum:');
+    const cleanHeading = isQuote ? 'ANGEBOT' : (isCredit ? 'GUTSCHRIFT' : 'RECHNUNG');
+    const cleanGrossLabel = isQuote ? 'Angebotsbetrag:' : (isCredit ? 'Gutschriftsbetrag:' : 'Rechnungsbetrag:');
 
     cleanContainer.innerHTML = `
         <div class="clean-body-content">
@@ -1501,15 +1599,15 @@ function renderCleanDocument() {
 
                 <!-- Document Meta Details (Right Aligned) -->
                 <div class="clean-doc-details">
-                    <div style="margin-bottom: 4px;"><strong style="font-size: 14.5px;">${isQuote ? 'Angebot Nr.:' : 'Rechnung Nr.:'}</strong> <span style="font-size: 15px; font-weight: 800; color:#0f172a;">${escapeHtml(appState.docNumber)}</span></div>
+                    <div style="margin-bottom: 4px;"><strong style="font-size: 14.5px;">${cleanDocNumLabel}</strong> <span style="font-size: 15px; font-weight: 800; color:#0f172a;">${escapeHtml(appState.docNumber)}</span></div>
                     <div style="margin-bottom: 4px;"><strong style="font-size: 14.5px;">Datum:</strong> <span style="font-size: 14.5px; font-weight: 700;">${escapeHtml(appState.docDate)}</span></div>
-                    <div style="margin-bottom: 4px;"><strong style="font-size: 14.5px;">${isQuote ? 'Gültig bis:' : 'Leistungszeitraum:'}</strong> <span style="font-size: 14.5px;">${escapeHtml(appState.servicePeriod)}</span></div>
+                    <div style="margin-bottom: 4px;"><strong style="font-size: 14.5px;">${cleanPeriodLabel}</strong> <span style="font-size: 14.5px;">${escapeHtml(appState.servicePeriod)}</span></div>
                     <div><strong style="font-size: 14px;">MwSt-Satz:</strong> <span style="font-size: 14px;">${appState.taxRate}%</span></div>
                 </div>
             </div>
 
             <!-- Document Heading (H1) -->
-            <h1 class="clean-h1-title">${isQuote ? 'ANGEBOT' : 'RECHNUNG'}</h1>
+            <h1 class="clean-h1-title">${cleanHeading}</h1>
 
             <!-- Pure Items Table -->
             <table class="clean-table">
@@ -1539,7 +1637,7 @@ function renderCleanDocument() {
                     <span>${formatCurrency(totals.taxAmount)}</span>
                 </div>
                 <div class="clean-total-row grand">
-                    <span>${isQuote ? 'Angebotsbetrag:' : 'Rechnungsbetrag:'}</span>
+                    <span>${cleanGrossLabel}</span>
                     <span style="white-space: nowrap;">${formatCurrency(totals.grossTotal)}</span>
                 </div>
                 ${firmaWageNoticeHtml}
@@ -1710,8 +1808,10 @@ function setupEventListeners() {
     // Mode Switcher Buttons
     document.getElementById('btn-mode-rechnung')?.addEventListener('click', () => setDocType('rechnung'));
     document.getElementById('btn-mode-angebot')?.addEventListener('click', () => setDocType('angebot'));
+    document.getElementById('btn-mode-gutschrift')?.addEventListener('click', () => setDocType('gutschrift'));
     document.getElementById('btn-mode-rechnung-top')?.addEventListener('click', () => setDocType('rechnung'));
     document.getElementById('btn-mode-angebot-top')?.addEventListener('click', () => setDocType('angebot'));
+    document.getElementById('btn-mode-gutschrift-top')?.addEventListener('click', () => setDocType('gutschrift'));
 
     // Quick Actions
     document.getElementById('btn-load-sample')?.addEventListener('click', () => {
@@ -1830,9 +1930,13 @@ function setupEventListeners() {
 function loadSampleData(type) {
     if (type === "angebot") {
         appState = JSON.parse(JSON.stringify(SAMPLE_QUOTE_DATA));
+    } else if (type === "gutschrift" && typeof SAMPLE_CREDIT_DATA !== 'undefined') {
+        appState = JSON.parse(JSON.stringify(SAMPLE_CREDIT_DATA));
+        appState.docNumber = getNextConsecutiveDocNumber("gutschrift");
     } else {
         appState = JSON.parse(JSON.stringify(SAMPLE_INVOICE_DATA));
     }
+    appState.activeArchiveId = null;
     renderAll();
     saveState();
 }
@@ -2628,10 +2732,11 @@ window.saveCurrentInvoiceToArchive = function(notifyUser = true) {
                     paidRegistry[String(invoiceId)]?.paid ||
                     (appState.docNumber && paidRegistry[String(appState.docNumber)]?.paid);
 
+    const docType = appState.docType || "rechnung";
     const invoiceRecord = {
         id: invoiceId,
-        docType: appState.docType || "rechnung",
-        docNumber: appState.docNumber || generateDocNumber("rechnung"),
+        docType: docType,
+        docNumber: appState.docNumber || generateDocNumber(docType),
         docDate: appState.docDate || formatDateForGermanDisplay(new Date()),
         servicePeriod: appState.servicePeriod || getCurrentMonthGerman(),
         taxRate: appState.taxRate || 19,
@@ -2664,13 +2769,15 @@ window.saveCurrentInvoiceToArchive = function(notifyUser = true) {
     const badge = document.getElementById('gen-active-status-badge');
     if (badge) {
         badge.textContent = `Gebucht: ${invoiceRecord.docNumber}`;
-        badge.style.borderColor = '#10b981';
-        badge.style.color = '#10b981';
+        badge.style.borderColor = docType === 'gutschrift' ? '#8b5cf6' : '#10b981';
+        badge.style.color = docType === 'gutschrift' ? '#6d28d9' : '#10b981';
     }
 
     if (notifyUser) {
-        if (appState.docType === 'angebot') {
+        if (docType === 'angebot') {
             showToast(`Angebot ${invoiceRecord.docNumber} (${formatCurrency(totals.grossTotal)}) in der Angebots-Übersicht gespeichert!`);
+        } else if (docType === 'gutschrift') {
+            showToast(`Gutschrift ${invoiceRecord.docNumber} (${formatCurrency(totals.grossTotal)}) in der Rechnungs-Übersicht gespeichert!`);
         } else {
             showToast(`Rechnung ${invoiceRecord.docNumber} (${formatCurrency(totals.grossTotal)}) im Archiv gespeichert!`);
         }
@@ -3243,7 +3350,8 @@ window.editInvoiceInGenerator = function(invoiceId) {
     }
 
     switchAppView('generator');
-    showToast(`Rechnung ${invoice.docNumber} in den Editor geladen.`);
+    const loadedLabel = invoice.docType === 'gutschrift' ? 'Gutschrift' : 'Rechnung';
+    showToast(`${loadedLabel} ${invoice.docNumber} in den Editor geladen.`);
 };
 
 window.createNewInvoiceInGenerator = function() {
@@ -3260,6 +3368,25 @@ window.createNewInvoiceInGenerator = function() {
     }
     switchAppView('generator');
     showToast(`Neues Rechnungsformular geöffnet (${appState.docNumber}).`);
+};
+
+window.createNewCreditNoteInGenerator = function() {
+    startCleanState();
+    appState.activeArchiveId = null;
+    appState.docType = "gutschrift";
+    appState.docNumber = getNextConsecutiveDocNumber("gutschrift");
+    appState.docDate = formatDateForGermanDisplay(new Date());
+    appState.servicePeriod = getCurrentMonthGerman();
+    appState.notesText = "Der oben genannte Gutschriftsbetrag wird innerhalb von 7 Tagen auf Ihr angegebenes Konto erstattet bzw. mit bestehenden Forderungen verrechnet.";
+    saveState();
+    const badge = document.getElementById('gen-active-status-badge');
+    if (badge) {
+        badge.textContent = `Neue Gutschrift: ${appState.docNumber}`;
+        badge.style.borderColor = '#8b5cf6';
+        badge.style.color = '#6d28d9';
+    }
+    switchAppView('generator');
+    showToast(`Neues Gutschrift-Formular geöffnet (${appState.docNumber}).`);
 };
 
 window.createNewQuoteInGenerator = function() {
@@ -3324,10 +3451,12 @@ window.updateAllAppStatesAndBadges = function() {
     const archive = getInvoicesArchive();
     const invoices = archive.filter(inv => (inv.docType || 'rechnung') !== 'angebot');
     const quotes = archive.filter(inv => inv.docType === 'angebot');
+    const creditsCount = invoices.filter(isCreditNoteDoc).length;
+    const regularInvoicesCount = invoices.length - creditsCount;
 
     const totalCount = invoices.length;
     const totalQuotesCount = quotes.length;
-    const totalGross = invoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
+    const totalGross = invoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
 
     // Calculate unique clients
     const clientsSet = new Set();
@@ -3340,7 +3469,7 @@ window.updateAllAppStatesAndBadges = function() {
 
     // 1. Launcher Badges & Counters
     const bCount = document.getElementById('launcher-count-badge');
-    if (bCount) bCount.textContent = `${totalCount} Rechnungen`;
+    if (bCount) bCount.textContent = creditsCount > 0 ? `${regularInvoicesCount} RE + ${creditsCount} GS` : `${totalCount} Rechnungen`;
 
     const bQuotes = document.getElementById('launcher-quotes-badge');
     if (bQuotes) bQuotes.textContent = `${totalQuotesCount} Angebote`;
@@ -3463,7 +3592,7 @@ let overviewFilter = {
     groupingMode: 'monthly', // 'monthly' | 'quarter' | 'list'
     sortBy: 'date-desc',
     searchTerm: '',
-    status: 'all' // 'all' | 'offen' | 'erinnerung' | 'mahnung' | 'bezahlt'
+    status: 'all' // 'all' | 'offen' | 'erinnerung' | 'mahnung' | 'bezahlt' | 'gutschrift'
 };
 
 window.setOverviewGroupingMode = function(mode) {
@@ -3482,10 +3611,10 @@ window.setOverviewGroupingMode = function(mode) {
 window.setOverviewStatusFilter = function(status) {
     overviewFilter.status = status || 'all';
     
-    // Update active class on filter buttons
-    const btns = document.querySelectorAll('#overview-status-filter-group .btn-status-filter');
+    // Update active class on filter pills
+    const btns = document.querySelectorAll('#overview-status-filter-group .neu-filter-pill');
     btns.forEach(btn => {
-        btn.classList.toggle('active', btn.getAttribute('data-status') === overviewFilter.status);
+        btn.classList.toggle('active', btn.id === `pill-status-${overviewFilter.status}`);
     });
 
     renderOverviewInvoices();
@@ -3674,6 +3803,23 @@ function parseGermanDate(str) {
 // ==========================================================================
 window.getInvoicePaymentStatus = function(inv) {
     const isPaid = (inv.paymentStatus === 'bezahlt' || inv.status === 'bezahlt' || inv.isPaid === true);
+    const isCredit = isCreditNoteDoc(inv);
+
+    if (isCredit) {
+        return {
+            status: isPaid ? 'bezahlt' : 'offen',
+            isPaid: isPaid,
+            isCredit: true,
+            isOverdue: false,
+            overdueDays: 0,
+            daysPassed: 0,
+            stage: 0,
+            label: isPaid ? '✓ Erstattet / Verrechnet' : '🧾 Gutschrift (Offen)',
+            badgeClass: isPaid ? 'badge-status-paid' : 'badge-status-credit',
+            subLabel: isPaid ? (inv.paidAt ? `verrechnet am ${inv.paidAt}` : 'Erstattet / Verrechnet') : 'Kundengutschrift (kein Mahnwesen)'
+        };
+    }
+
     if (isPaid) {
         let subText = inv.paidAt ? `am ${inv.paidAt}` : 'Zahlung eingegangen';
         if (inv.wasMahnungResolved) {
@@ -3754,7 +3900,8 @@ window.toggleInvoicePaidStatus = function(invId, explicitPaid) {
     if (!inv) return;
 
     const currentStatus = getInvoicePaymentStatus(inv);
-    const wasInMahnung = currentStatus.status === 'mahnung' || currentStatus.status === 'erinnerung' || inv.wasMahnungResolved;
+    const isCredit = isCreditNoteDoc(inv);
+    const wasInMahnung = !isCredit && (currentStatus.status === 'mahnung' || currentStatus.status === 'erinnerung' || inv.wasMahnungResolved);
 
     let shouldMarkPaid;
     if (typeof explicitPaid === 'boolean') {
@@ -3770,7 +3917,7 @@ window.toggleInvoicePaidStatus = function(invId, explicitPaid) {
         delete inv.paidAt;
         delete inv.wasMahnungResolved;
         unmarkInvoiceInPaidRegistry(inv.id, inv.docNumber);
-        showToast(`Rechnung ${inv.docNumber} wieder als "Offen" markiert`);
+        showToast(`${isCredit ? 'Gutschrift' : 'Rechnung'} ${inv.docNumber} wieder als "Offen" markiert`);
     } else {
         const paidDate = new Date().toLocaleDateString('de-DE');
         inv.paymentStatus = 'bezahlt';
@@ -3778,7 +3925,9 @@ window.toggleInvoicePaidStatus = function(invId, explicitPaid) {
         inv.isPaid = true;
         inv.paidAt = paidDate;
         markInvoiceInPaidRegistry(inv.id, inv.docNumber, paidDate);
-        if (wasInMahnung) {
+        if (isCredit) {
+            showToast(`Gutschrift ${inv.docNumber} als erstattet / verrechnet verbucht ✓`);
+        } else if (wasInMahnung) {
             inv.wasMahnungResolved = true;
             showToast(`Rechnung ${inv.docNumber} als bezahlt verbucht ✓ Mahnung aufgehoben!`);
         } else {
@@ -3803,16 +3952,18 @@ window.renderOverviewInvoices = function() {
     let archive = getInvoicesArchive().filter(inv => (inv.docType || 'rechnung') !== 'angebot');
     const allInvoices = [...archive];
 
-    // Calculate global status counts across all invoices
+    // Calculate global status counts across all invoices & credit notes
     const totalAllCount = allInvoices.length;
     let countOpen = 0;
     let countReminder = 0;
     let countDunning = 0;
     let countPaid = 0;
+    let countCredits = 0;
     const reminderInvoices = [];
     const dunningInvoices = [];
 
     allInvoices.forEach(inv => {
+        if (isCreditNoteDoc(inv)) countCredits++;
         const payInfo = getInvoicePaymentStatus(inv);
         if (payInfo.status === 'bezahlt') {
             countPaid++;
@@ -3833,11 +3984,13 @@ window.renderOverviewInvoices = function() {
     const cntErinnerung = document.getElementById('status-count-erinnerung');
     const cntMahnung = document.getElementById('status-count-mahnung');
     const cntBezahlt = document.getElementById('status-count-bezahlt');
+    const cntGutschrift = document.getElementById('status-count-gutschrift');
     if (cntAll) cntAll.textContent = String(totalAllCount);
     if (cntOffen) cntOffen.textContent = String(countOpen);
     if (cntErinnerung) cntErinnerung.textContent = String(countReminder);
     if (cntMahnung) cntMahnung.textContent = String(countDunning);
     if (cntBezahlt) cntBezahlt.textContent = String(countPaid);
+    if (cntGutschrift) cntGutschrift.textContent = String(countCredits);
 
     // Render Overdue & Dunning Notification Banners
     const alertBox = document.getElementById('overview-dunning-alerts');
@@ -3974,9 +4127,13 @@ window.renderOverviewInvoices = function() {
         });
     }
 
-    // 3. Filter by Payment Status (all, offen, erinnerung, mahnung, bezahlt)
+    // 3. Filter by Payment Status / Type (all, offen, erinnerung, mahnung, bezahlt, gutschrift)
     if (overviewFilter.status && overviewFilter.status !== 'all') {
-        archive = archive.filter(inv => getInvoicePaymentStatus(inv).status === overviewFilter.status);
+        if (overviewFilter.status === 'gutschrift') {
+            archive = archive.filter(isCreditNoteDoc);
+        } else {
+            archive = archive.filter(inv => getInvoicePaymentStatus(inv).status === overviewFilter.status);
+        }
     }
 
     // 4. Sort
@@ -4002,10 +4159,10 @@ window.renderOverviewInvoices = function() {
         }
     });
 
-    // 5. Update KPI Ribbon
-    const totalGross = archive.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
-    const totalNet = archive.reduce((s, inv) => s + (parseFloat(inv.totalNet) || 0), 0);
-    const totalTax = archive.reduce((s, inv) => s + (parseFloat(inv.totalTax) || 0), 0);
+    // 5. Update KPI Ribbon (Gutschriften werden ertragsmindernd mit negativem Vorzeichen saldiert)
+    const totalGross = archive.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
+    const totalNet = archive.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalNet) || 0)), 0);
+    const totalTax = archive.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalTax) || 0)), 0);
 
     const kpiGross = document.getElementById('kpi-total-gross');
     const kpiNet = document.getElementById('kpi-total-net');
@@ -4030,7 +4187,7 @@ window.renderOverviewInvoices = function() {
         }
     }
 
-    // 6. Render Invoices Cards
+    // 6. Render Invoices & Credit Note Cards
     if (archive.length === 0) {
         listContainer.innerHTML = `
             <div style="background: #ffffff; border-radius: 12px; padding: 48px 24px; text-align: center; border: 1px dashed #cbd5e1;">
@@ -4039,7 +4196,7 @@ window.renderOverviewInvoices = function() {
                         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                     </svg>
                 </div>
-                <h3 style="color: #1e293b; font-size: 1.15rem; font-weight: 700; margin-bottom: 6px;">Keine Rechnungen gefunden</h3>
+                <h3 style="color: #1e293b; font-size: 1.15rem; font-weight: 700; margin-bottom: 6px;">Keine Belege gefunden</h3>
                 <p style="color: #64748b; font-size: 0.88rem; margin-bottom: 18px;">Für den gewählten Zeitraum, Suchbegriff oder Status-Filter liegen keine Belege vor.</p>
                 <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
                     <button type="button" class="neu-btn" onclick="resetAllOverviewFilters()" style="padding: 9px 18px; font-weight: 700; color: #0284c7; background: #f0f9ff; border: 1.5px solid #bae6fd; cursor: pointer;">
@@ -4056,6 +4213,7 @@ window.renderOverviewInvoices = function() {
 
     function renderSingleInvoiceCard(inv) {
         const payInfo = getInvoicePaymentStatus(inv);
+        const isCredit = isCreditNoteDoc(inv);
         const clientName = (inv.client && inv.client.name) ? escapeHtml(inv.client.name) : "Kein Kundenname";
         const clientAddr = (inv.client && (inv.client.street || inv.client.zipCity))
             ? escapeHtml(`${inv.client.street ? inv.client.street + ', ' : ''}${inv.client.zipCity || ''}`)
@@ -4068,13 +4226,18 @@ window.renderOverviewInvoices = function() {
         const mKey = !isNaN(d.getFullYear()) ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : 'unknown';
         const qKey = !isNaN(d.getFullYear()) ? `${d.getFullYear()}-Q${Math.floor(d.getMonth() / 3) + 1}` : 'unknown';
 
+        const cardTypeClass = isCredit ? 'is-credit-note' : (payInfo.status === 'mahnung' ? 'is-overdue-mahnung' : '');
+        const grossPrefix = isCredit ? '- ' : '';
+        const taxPctLabel = inv.taxRate !== undefined ? inv.taxRate : 19;
+
         return `
-            <div class="overview-invoice-card ${payInfo.status === 'mahnung' ? 'is-overdue-mahnung' : ''}" id="card-${inv.id}">
+            <div class="overview-invoice-card ${cardTypeClass}" id="card-${inv.id}">
                 <!-- Meta: Doc number & Date & Status -->
                 <div class="card-col-meta">
-                    <div style="display: flex; align-items: center; gap: 8px;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                         <input type="checkbox" class="overview-invoice-chk" data-month="${mKey}" data-quarter="${qKey}" value="${inv.id}" onchange="updateOverviewSelectedState()" style="width: 16px; height: 16px; accent-color: #0284c7; cursor: pointer;">
                         <span class="card-doc-num">${escapeHtml(inv.docNumber)}</span>
+                        ${isCredit ? '<span class="card-doc-type-pill credit-pill">Gutschrift</span>' : ''}
                     </div>
                     <span class="card-doc-date">Datum: ${escapeHtml(inv.docDate)}</span>
                     <span class="card-status-badge ${payInfo.badgeClass}">${payInfo.label}</span>
@@ -4090,14 +4253,18 @@ window.renderOverviewInvoices = function() {
 
                 <!-- Financial Totals -->
                 <div class="card-col-totals">
-                    <div class="card-gross-amount">${formatCurrency(inv.totalGross)}</div>
-                    <div class="card-net-tax">Netto: ${formatCurrency(inv.totalNet)} | 19% USt: ${formatCurrency(inv.totalTax)}</div>
+                    <div class="card-gross-amount" style="${isCredit ? 'color: #6d28d9;' : ''}">${grossPrefix}${formatCurrency(inv.totalGross)}</div>
+                    <div class="card-net-tax">Netto: ${grossPrefix}${formatCurrency(inv.totalNet)} | ${taxPctLabel}% USt: ${grossPrefix}${formatCurrency(inv.totalTax)}</div>
                 </div>
 
                 <!-- Action Toolbar: Edit, Delete, PDF, XML & Dunning -->
                 <div class="card-col-actions">
                     ${!payInfo.isPaid ? (
-                        payInfo.status === 'mahnung' ? `
+                        isCredit ? `
+                            <button type="button" class="btn-card-action" onclick="toggleInvoicePaidStatus('${inv.id}', true)" style="color: #6d28d9; font-weight: 700; border-color: #c4b5fd; background: #f5f3ff;" title="Gutschrift als erstattet bzw. verrechnet markieren">
+                                ✓ Erstattet
+                            </button>
+                        ` : payInfo.status === 'mahnung' ? `
                             <button type="button" class="btn-card-action" onclick="toggleInvoicePaidStatus('${inv.id}', true)" style="color: #047857; font-weight: 800; border: 1.5px solid #059669; background: #ecfdf5; box-shadow: 0 1px 4px rgba(5, 150, 105, 0.18); display: inline-flex; align-items: center; gap: 5px;" title="Rechnung im Status Mahnung als bezahlt verbuchen und Mahnwesen abschließen">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
                                 <span>✓ Zahlung erhalten</span>
@@ -4118,13 +4285,13 @@ window.renderOverviewInvoices = function() {
                         </button>
                     `}
 
-                    ${(payInfo.status === 'erinnerung' || payInfo.status === 'mahnung') ? `
+                    ${(!isCredit && (payInfo.status === 'erinnerung' || payInfo.status === 'mahnung')) ? `
                         <button type="button" class="btn-card-action action-dunning-btn" onclick="openDunningModal('${inv.id}', ${payInfo.stage})" style="color: #dc2626; font-weight: 800; border-color: #fca5a5; background: #fff1f2;" title="Mahnschreiben oder Zahlungserinnerung generieren">
                             📄 Mahnschreiben
                         </button>
                     ` : ''}
 
-                    <button type="button" class="btn-card-action btn-action-edit" onclick="editInvoiceInGenerator('${inv.id}')" title="Rechnung bearbeiten">
+                    <button type="button" class="btn-card-action btn-action-edit" onclick="editInvoiceInGenerator('${inv.id}')" title="${isCredit ? 'Gutschrift bearbeiten' : 'Rechnung bearbeiten'}">
                         Bearbeiten
                     </button>
                     <button type="button" class="btn-card-action btn-action-xml" onclick="exportInvoiceIdToXRechnung('${inv.id}')" title="Rechtskonformes XRechnung XML ansehen">
@@ -4133,7 +4300,7 @@ window.renderOverviewInvoices = function() {
                     <button type="button" class="btn-card-action" onclick="downloadInvoicePdfDirect('${inv.id}')" title="PDF Beleg herunterladen">
                         PDF
                     </button>
-                    <button type="button" class="btn-card-action btn-action-delete" onclick="promptAdminDeleteInvoice('${inv.id}')" title="Rechnung nur mit Admin-Passwort löschbar (GoBD-Schutz)" style="color: #94a3b8; border: 1px dashed #cbd5e1; background: #f8fafc; font-size: 0.78rem; display: inline-flex; align-items: center; gap: 4px;">
+                    <button type="button" class="btn-card-action btn-action-delete" onclick="promptAdminDeleteInvoice('${inv.id}')" title="Beleg nur mit Admin-Passwort löschbar (GoBD-Schutz)" style="color: #94a3b8; border: 1px dashed #cbd5e1; background: #f8fafc; font-size: 0.78rem; display: inline-flex; align-items: center; gap: 4px;">
                         <span>🔒 Löschen (Admin)</span>
                     </button>
                 </div>
@@ -4184,10 +4351,11 @@ window.renderOverviewInvoices = function() {
                 });
             }
             const grp = monthGroups.get(mKey);
+            const sign = getDocFinancialSign(inv);
             grp.invoices.push(inv);
-            grp.totalGross += (parseFloat(inv.totalGross) || 0);
-            grp.totalNet += (parseFloat(inv.totalNet) || 0);
-            grp.totalTax += (parseFloat(inv.totalTax) || 0);
+            grp.totalGross += sign * (parseFloat(inv.totalGross) || 0);
+            grp.totalNet += sign * (parseFloat(inv.totalNet) || 0);
+            grp.totalTax += sign * (parseFloat(inv.totalTax) || 0);
         });
 
         const sortedGroups = Array.from(monthGroups.values()).sort((a, b) => b.key.localeCompare(a.key));
@@ -4201,14 +4369,14 @@ window.renderOverviewInvoices = function() {
                                 <input type="checkbox" class="overview-month-group-chk" data-month="${grp.key}" onchange="toggleSelectMonthInvoices('${grp.key}', this.checked)" style="width: 17px; height: 17px; accent-color: #0284c7; cursor: pointer;">
                                 <span class="overview-group-title">📅 ${escapeHtml(grp.label)}</span>
                             </label>
-                            <span class="overview-group-badge">${grp.invoices.length} ${grp.invoices.length === 1 ? 'Rechnung' : 'Rechnungen'}</span>
+                            <span class="overview-group-badge">${grp.invoices.length} ${grp.invoices.length === 1 ? 'Beleg' : 'Belege'}</span>
                             <div class="overview-group-kpis">
                                 <span>Brutto: <strong>${formatCurrency(grp.totalGross)}</strong></span>
                                 <span style="color: #64748b;">(Netto: ${formatCurrency(grp.totalNet)} | USt: ${formatCurrency(grp.totalTax)})</span>
                             </div>
                         </div>
                         <div class="overview-group-header-actions">
-                            <button type="button" class="btn-group-export-zip" onclick="exportMonthInvoicesArchive('${grp.key}')" title="Alle ${grp.invoices.length} Rechnungen für ${escapeHtml(grp.label)} als PDF-Archiv (.zip) herunterladen">
+                            <button type="button" class="btn-group-export-zip" onclick="exportMonthInvoicesArchive('${grp.key}')" title="Alle ${grp.invoices.length} Belege für ${escapeHtml(grp.label)} als PDF-Archiv (.zip) herunterladen">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                                     <polyline points="7 10 12 15 17 10"></polyline>
@@ -4245,10 +4413,11 @@ window.renderOverviewInvoices = function() {
                 });
             }
             const grp = quarterGroups.get(qKey);
+            const sign = getDocFinancialSign(inv);
             grp.invoices.push(inv);
-            grp.totalGross += (parseFloat(inv.totalGross) || 0);
-            grp.totalNet += (parseFloat(inv.totalNet) || 0);
-            grp.totalTax += (parseFloat(inv.totalTax) || 0);
+            grp.totalGross += sign * (parseFloat(inv.totalGross) || 0);
+            grp.totalNet += sign * (parseFloat(inv.totalNet) || 0);
+            grp.totalTax += sign * (parseFloat(inv.totalTax) || 0);
         });
 
         const sortedQGroups = Array.from(quarterGroups.values()).sort((a, b) => b.key.localeCompare(a.key));
@@ -4262,7 +4431,7 @@ window.renderOverviewInvoices = function() {
                                 <input type="checkbox" class="overview-quarter-group-chk" data-quarter="${grp.key}" onchange="toggleSelectQuarterInvoices('${grp.key}', this.checked)" style="width: 17px; height: 17px; accent-color: #0284c7; cursor: pointer;">
                                 <span class="overview-group-title">📊 ${escapeHtml(grp.label)}</span>
                             </label>
-                            <span class="overview-group-badge">${grp.invoices.length} ${grp.invoices.length === 1 ? 'Rechnung' : 'Rechnungen'}</span>
+                            <span class="overview-group-badge">${grp.invoices.length} ${grp.invoices.length === 1 ? 'Beleg' : 'Belege'}</span>
                             <div class="overview-group-kpis">
                                 <span>Brutto: <strong>${formatCurrency(grp.totalGross)}</strong></span>
                                 <span style="color: #64748b;">(Netto: ${formatCurrency(grp.totalNet)} | USt: ${formatCurrency(grp.totalTax)})</span>
@@ -5088,35 +5257,38 @@ window.exportInvoicesToZipArchive = async function(invoices, archiveTitle, archi
 
         // Generate DATEV / Excel Rechnungsjournal CSV
         if (statusDetail) statusDetail.textContent = "Erstelle DATEV / Excel Rechnungsjournal (.csv)...";
-        let csv = "\uFEFFRechnungsnummer;Datum;Leistungszeitraum;Kunde;Strasse;PLZ_Ort;Netto_EUR;MwSt_EUR;Brutto_EUR;Zahlungsstatus\r\n";
+        let csv = "\uFEFFBelegnummer;Belegtyp;Datum;Leistungszeitraum;Kunde;Strasse;PLZ_Ort;Netto_EUR;MwSt_EUR;Brutto_EUR;Zahlungsstatus\r\n";
         invoices.forEach(inv => {
             const pay = getInvoicePaymentStatus(inv);
-            const net = (parseFloat(inv.totalNet || 0)).toFixed(2).replace('.', ',');
-            const tax = (parseFloat(inv.totalTax || 0)).toFixed(2).replace('.', ',');
-            const gross = (parseFloat(inv.totalGross || 0)).toFixed(2).replace('.', ',');
+            const sign = getDocFinancialSign(inv);
+            const typeLabel = isCreditNoteDoc(inv) ? 'Gutschrift' : 'Rechnung';
+            const net = (sign * parseFloat(inv.totalNet || 0)).toFixed(2).replace('.', ',');
+            const tax = (sign * parseFloat(inv.totalTax || 0)).toFixed(2).replace('.', ',');
+            const gross = (sign * parseFloat(inv.totalGross || 0)).toFixed(2).replace('.', ',');
             const name = ((inv.client && inv.client.name) || '').replace(/"/g, '""');
             const street = ((inv.client && inv.client.street) || '').replace(/"/g, '""');
             const zipCity = ((inv.client && inv.client.zipCity) || '').replace(/"/g, '""');
-            csv += `"${inv.docNumber}";"${inv.docDate}";"${inv.servicePeriod || ''}";"${name}";"${street}";"${zipCity}";"${net}";"${tax}";"${gross}";"${pay.label}"\r\n`;
+            csv += `"${inv.docNumber}";"${typeLabel}";"${inv.docDate}";"${inv.servicePeriod || ''}";"${name}";"${street}";"${zipCity}";"${net}";"${tax}";"${gross}";"${pay.label}"\r\n`;
         });
         zip.file(`Rechnungsjournal_${archiveSlug}.csv`, csv);
 
         // Generate Summary TXT Manifest
-        const sumGross = invoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
-        const sumNet = invoices.reduce((s, inv) => s + (parseFloat(inv.totalNet) || 0), 0);
-        const sumTax = invoices.reduce((s, inv) => s + (parseFloat(inv.totalTax) || 0), 0);
+        const sumGross = invoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
+        const sumNet = invoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalNet) || 0)), 0);
+        const sumTax = invoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalTax) || 0)), 0);
         let txt = `========================================================================\r\n`;
-        txt += `PALNAU GARTENBAU GMBH • RECHNUNGSARCHIV\r\n`;
+        txt += `PALNAU GARTENBAU GMBH • RECHNUNGS- & GUTSCHRIFTENARCHIV\r\n`;
         txt += `Reihelberg 3, 75210 Keltern-Dietlingen\r\n`;
         txt += `Archiv: ${archiveTitle}\r\n`;
         txt += `Erstellt am: ${new Date().toLocaleDateString('de-DE')} um ${new Date().toLocaleTimeString('de-DE')} Uhr\r\n`;
-        txt += `Anzahl Rechnungen: ${invoices.length}\r\n`;
+        txt += `Anzahl Belege: ${invoices.length}\r\n`;
         txt += `Gesamtsumme Brutto: ${formatCurrency(sumGross)}\r\n`;
         txt += `Gesamtsumme Netto:  ${formatCurrency(sumNet)}\r\n`;
         txt += `Gesamtsumme 19% USt: ${formatCurrency(sumTax)}\r\n`;
         txt += `========================================================================\r\n\r\n`;
         invoices.forEach((inv, idx) => {
-            txt += `${idx + 1}. [${inv.docNumber}] Datum: ${inv.docDate} | Kunde: ${(inv.client && inv.client.name) || 'Kunde'} | Brutto: ${formatCurrency(inv.totalGross)}\r\n`;
+            const signPrefix = isCreditNoteDoc(inv) ? '-' : '';
+            txt += `${idx + 1}. [${inv.docNumber}] Datum: ${inv.docDate} | Kunde: ${(inv.client && inv.client.name) || 'Kunde'} | Brutto: ${signPrefix}${formatCurrency(inv.totalGross)}\r\n`;
         });
         zip.file(`Rechnungsuebersicht_${archiveSlug}.txt`, txt);
 
@@ -5246,7 +5418,9 @@ window.handleDocDateChange = function(val) {
         const d = parseGermanDate(norm);
         if (d && !isNaN(d.getFullYear())) {
             const yr = d.getFullYear();
-            const prefix = (appState.docType === 'angebot') ? `ANG-${yr}-` : `RE-${yr}-`;
+            const prefix = (appState.docType === 'angebot')
+                ? `ANG-${yr}-`
+                : (appState.docType === 'gutschrift' ? `GS-${yr}-` : `RE-${yr}-`);
             if (appState.docNumber && !appState.docNumber.startsWith(prefix)) {
                 appState.docNumber = getNextConsecutiveDocNumber(appState.docType, yr);
                 const metaNum = document.getElementById('doc-meta-number');
@@ -5987,7 +6161,8 @@ window.exportCurrentInvoiceToXRechnung = function() {
         showToast("XML Generator nicht verfügbar.");
         return;
     }
-    const xml = generateXRechnungXML(appState);
+    const totals = (typeof calculateTotals === 'function') ? calculateTotals() : {};
+    const xml = generateXRechnungXML({ ...appState, ...totals });
     openXRechnungModal(xml, appState.docNumber);
 };
 
@@ -6629,10 +6804,11 @@ window.renderClientsView = function() {
                 recentService: (inv.items && inv.items[0]) ? inv.items[0].title : "GalaBau Arbeiten"
             };
         }
+        const sign = getDocFinancialSign(inv);
         clientsMap[key].invoices.push(inv);
-        clientsMap[key].totalGross += (parseFloat(inv.totalGross) || 0);
-        clientsMap[key].totalNet += (parseFloat(inv.totalNet) || 0);
-        clientsMap[key].totalTax += (parseFloat(inv.totalTax) || 0);
+        clientsMap[key].totalGross += sign * (parseFloat(inv.totalGross) || 0);
+        clientsMap[key].totalNet += sign * (parseFloat(inv.totalNet) || 0);
+        clientsMap[key].totalTax += sign * (parseFloat(inv.totalTax) || 0);
         if (inv.client.street) clientsMap[key].street = inv.client.street;
         if (inv.client.zipCity) clientsMap[key].zipCity = inv.client.zipCity;
     });
@@ -6877,9 +7053,10 @@ window.exportClientsToCsv = function() {
                 lastDate: inv.docDate
             };
         }
+        const sign = getDocFinancialSign(inv);
         clientsMap[key].invoicesCount++;
-        clientsMap[key].totalGross += (parseFloat(inv.totalGross) || 0);
-        clientsMap[key].totalNet += (parseFloat(inv.totalNet) || 0);
+        clientsMap[key].totalGross += sign * (parseFloat(inv.totalGross) || 0);
+        clientsMap[key].totalNet += sign * (parseFloat(inv.totalNet) || 0);
     });
 
     const rows = [
@@ -7065,10 +7242,10 @@ function renderPowerBiDashboard() {
     // Fully filtered for selected month & year
     const filteredInvoices = getFilteredFinInvoices();
 
-    // 1. Compute Revenue (Einnahmen)
-    const sumGross = filteredInvoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
-    const sumNet = filteredInvoices.reduce((s, inv) => s + (parseFloat(inv.totalNet) || 0), 0);
-    const sumTax = filteredInvoices.reduce((s, inv) => s + (parseFloat(inv.totalTax) || 0), 0);
+    // 1. Compute Revenue (Einnahmen abzgl. Gutschriften)
+    const sumGross = filteredInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
+    const sumNet = filteredInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalNet) || 0)), 0);
+    const sumTax = filteredInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalTax) || 0)), 0);
     const countInvoices = filteredInvoices.length;
 
     // Unique clients in period
@@ -7086,7 +7263,7 @@ function renderPowerBiDashboard() {
         const st = (i.paymentStatus || i.status || '').toLowerCase();
         return st === 'bezahlt';
     });
-    const paidGross = paidInvoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
+    const paidGross = paidInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
     const openGross = sumGross - paidGross;
     const paidRatePct = sumGross > 0 ? Math.round((paidGross / sumGross) * 100) : 100;
 
@@ -7146,7 +7323,7 @@ function renderPowerBiDashboard() {
             const d = parseGermanDate(inv.docDate);
             return d.getFullYear() === prevY && (d.getMonth() + 1) === prevM;
         });
-        prevGross = prevInvoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
+        prevGross = prevInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
 
         if (typeof getExpensesForMonth === 'function') {
             const pExp = getExpensesForMonth(prevY, prevMKey);
@@ -7158,7 +7335,7 @@ function renderPowerBiDashboard() {
             const d = parseGermanDate(inv.docDate);
             return d.getFullYear() === (curYear - 1);
         });
-        prevGross = prevInvoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
+        prevGross = prevInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
 
         if (typeof getExpensesForYear === 'function') {
             const pExp = getExpensesForYear(curYear - 1);
@@ -7362,8 +7539,8 @@ function renderPowerBiDashboard() {
                 const d = parseGermanDate(inv.docDate);
                 return d.getMonth() === m;
             });
-            const mNet = mInvoices.reduce((s, inv) => s + (parseFloat(inv.totalNet) || 0), 0);
-            const mGross = mInvoices.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
+            const mNet = mInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalNet) || 0)), 0);
+            const mGross = mInvoices.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
 
             let mExp = { totalGross: 0, totalNet: 0, recurringTotal: 0, deviationsTotal: 0 };
             if (typeof getExpensesForMonth === 'function') {
@@ -7431,11 +7608,14 @@ function renderPowerBiDashboard() {
 
         const now = new Date();
         filteredInvoices.forEach(inv => {
-            const gr = parseFloat(inv.totalGross) || 0;
+            const gr = getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0);
             const st = (inv.paymentStatus || inv.status || '').toLowerCase();
             if (st === 'bezahlt') {
                 paidSum += gr;
                 paidCount++;
+            } else if (isCreditNoteDoc(inv)) {
+                openSum += gr;
+                openCount++;
             } else {
                 const docD = parseGermanDate(inv.docDate);
                 const diffDays = Math.floor((now - docD) / (1000 * 60 * 60 * 24));
@@ -7824,9 +8004,9 @@ function renderQuartersTableView() {
             return d.getFullYear() === parseInt(quartersSelectedYear, 10);
         });
 
-    const sumGross = yearFiltered.reduce((s, inv) => s + (parseFloat(inv.totalGross) || 0), 0);
-    const sumNet = yearFiltered.reduce((s, inv) => s + (parseFloat(inv.totalNet) || 0), 0);
-    const sumTax = yearFiltered.reduce((s, inv) => s + (parseFloat(inv.totalTax) || 0), 0);
+    const sumGross = yearFiltered.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalGross) || 0)), 0);
+    const sumNet = yearFiltered.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalNet) || 0)), 0);
+    const sumTax = yearFiltered.reduce((s, inv) => s + (getDocFinancialSign(inv) * (parseFloat(inv.totalTax) || 0)), 0);
     const sumCount = yearFiltered.length;
 
     const yearNum = (quartersSelectedYear === 'all') ? 2026 : parseInt(quartersSelectedYear, 10);
@@ -7842,11 +8022,12 @@ function renderQuartersTableView() {
         const d = parseGermanDate(inv.docDate);
         const m = d.getMonth() + 1;
         const qIdx = Math.floor((m - 1) / 3);
+        const sign = getDocFinancialSign(inv);
         if (quarters[qIdx]) {
             quarters[qIdx].invoices.push(inv);
-            quarters[qIdx].gross += (parseFloat(inv.totalGross) || 0);
-            quarters[qIdx].net += (parseFloat(inv.totalNet) || 0);
-            quarters[qIdx].tax += (parseFloat(inv.totalTax) || 0);
+            quarters[qIdx].gross += sign * (parseFloat(inv.totalGross) || 0);
+            quarters[qIdx].net += sign * (parseFloat(inv.totalNet) || 0);
+            quarters[qIdx].tax += sign * (parseFloat(inv.totalTax) || 0);
         }
     });
 
@@ -10197,67 +10378,13 @@ window.getExpensesData = function() {
             return JSON.parse(JSON.stringify(DEFAULT_EXPENSES_DATA));
         }
         const parsed = JSON.parse(raw);
+        let needsSave = false;
+
         if (!parsed.recurring || !Array.isArray(parsed.recurring)) {
             parsed.recurring = JSON.parse(JSON.stringify(DEFAULT_EXPENSES_DATA.recurring));
-        }
-        if (!parsed.deviations || !Array.isArray(parsed.deviations)) {
-            parsed.deviations = [];
-        }
-
-        let needsSave = false;
-        const dummyDevIds = ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5', 'dev-6', 'dev-7'];
-
-        // 1. September-Einträge des Nutzers erfassen und auf alle Monate als Fixkosten übertragen
-        const userEntriesToTransfer = [];
-        parsed.deviations.forEach(d => {
-            const isDummy = dummyDevIds.includes(d.id);
-            const isSeptember = d.monthKey === '2026-09' || d.monthKey === '2025-09' || 
-                                (typeof d.monthKey === 'string' && d.monthKey.endsWith('-09')) ||
-                                (typeof d.date === 'string' && (d.date.includes('.09.') || d.date.includes('/09/'))) ||
-                                (typeof d.title === 'string' && d.title.toLowerCase().includes('september')) ||
-                                (typeof d.notes === 'string' && d.notes.toLowerCase().includes('september'));
-
-            // Benutzerdefinierte September-Einträge oder vom Benutzer erfasste Sonderausgaben als Fixkosten übernehmen
-            if (isSeptember || !isDummy) {
-                userEntriesToTransfer.push(d);
-            }
-        });
-
-        if (userEntriesToTransfer.length > 0) {
-            userEntriesToTransfer.forEach(entry => {
-                const existingIdx = parsed.recurring.findIndex(r => 
-                    String(r.id) === String(entry.id) ||
-                    (r.title && entry.title && r.title.trim().toLowerCase() === entry.title.trim().toLowerCase())
-                );
-                if (existingIdx !== -1) {
-                    parsed.recurring[existingIdx] = {
-                        ...parsed.recurring[existingIdx],
-                        title: entry.title,
-                        category: entry.category || parsed.recurring[existingIdx].category || 'Sonstige Ausgaben',
-                        amount: parseFloat(entry.amount) || parsed.recurring[existingIdx].amount,
-                        taxRate: entry.taxRate !== undefined ? entry.taxRate : parsed.recurring[existingIdx].taxRate,
-                        status: entry.status || parsed.recurring[existingIdx].status || 'paid',
-                        notes: entry.notes || parsed.recurring[existingIdx].notes || '',
-                        active: true
-                    };
-                } else {
-                    parsed.recurring.push({
-                        id: 'rec-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),
-                        title: entry.title,
-                        category: entry.category || 'Sonstige Ausgaben',
-                        amount: parseFloat(entry.amount) || 0,
-                        taxRate: entry.taxRate !== undefined ? entry.taxRate : 19,
-                        status: entry.status || 'paid',
-                        notes: entry.notes || '',
-                        active: true
-                    });
-                }
-            });
             needsSave = true;
         }
-
-        // 2. Dummy-Einträge und abweichende Kosten vollständig bereinigen
-        if (parsed.deviations.length > 0) {
+        if (!parsed.deviations || !Array.isArray(parsed.deviations)) {
             parsed.deviations = [];
             needsSave = true;
         }
@@ -10295,6 +10422,35 @@ window.saveExpensesData = function(data) {
 
 // --- Financial Calculation Helpers for Single Month & Full Year ---
 
+window.normalizeExpenseMonthKey = function(year, monthKeyOrIdx) {
+    const curYear = parseInt(year, 10) || 2026;
+    let mStr = String(monthKeyOrIdx || '01');
+    if (mStr.includes('-')) {
+        mStr = mStr.split('-')[1];
+    }
+    mStr = mStr.padStart(2, '0');
+    return `${curYear}-${mStr}`;
+};
+
+window.isRecurringExpenseActiveInMonth = function(item, yearOrFullKey, monthOpt) {
+    if (!item || item.active === false) return false;
+    if (!item.startMonthKey || item.startMonthKey === 'all') return true;
+    const fullKey = (monthOpt !== undefined)
+        ? normalizeExpenseMonthKey(yearOrFullKey, monthOpt)
+        : String(yearOrFullKey || '');
+    return fullKey >= String(item.startMonthKey);
+};
+
+window.formatExpenseMonthKeyShort = function(monthKey) {
+    if (!monthKey || monthKey === 'all') return 'Alle Monate';
+    const parts = String(monthKey).split('-');
+    if (parts.length !== 2) return String(monthKey);
+    const yr = parts[0];
+    const mIdx = parseInt(parts[1], 10) - 1;
+    const mShort = (typeof GERMAN_MONTH_SHORT !== 'undefined' && GERMAN_MONTH_SHORT[mIdx]) ? GERMAN_MONTH_SHORT[mIdx] : parts[1];
+    return `${mShort} ${yr}`;
+};
+
 window.getExpensesForMonth = function(year, monthKeyOrIdx) {
     const data = getExpensesData();
     const curYear = parseInt(year, 10) || 2026;
@@ -10308,11 +10464,13 @@ window.getExpensesForMonth = function(year, monthKeyOrIdx) {
     let recurringTotal = 0;
     let recurringNet = 0;
     let recurringVat = 0;
+    let activeRecurringCount = 0;
     const categoryBreakdown = {};
 
-    // 1. Regular Recurring Costs (active ones)
+    // 1. Regular Recurring Costs (active in this month based on startMonthKey)
     (data.recurring || []).forEach(item => {
-        if (item.active === false) return;
+        if (!isRecurringExpenseActiveInMonth(item, fullKey)) return;
+        activeRecurringCount++;
         const gross = parseFloat(item.amount) || 0;
         const rate = parseFloat(item.taxRate) || 0;
         const net = rate > 0 ? (gross / (1 + rate / 100)) : gross;
@@ -10326,7 +10484,7 @@ window.getExpensesForMonth = function(year, monthKeyOrIdx) {
         categoryBreakdown[cat] = (categoryBreakdown[cat] || 0) + gross;
     });
 
-    // 2. Month-specific deviations (Sonderausgaben / Abweichungen)
+    // 2. Month-specific single-month expenses (Sonderausgaben / Abweichungen)
     let deviationsTotal = 0;
     let deviationsNet = 0;
     let deviationsVat = 0;
@@ -10364,7 +10522,7 @@ window.getExpensesForMonth = function(year, monthKeyOrIdx) {
         deviationsTotal,
         categoryBreakdown,
         deviationsList,
-        count: (data.recurring || []).filter(r => r.active !== false).length + deviationsList.length
+        count: activeRecurringCount + deviationsList.length
     };
 };
 
@@ -10380,17 +10538,26 @@ window.getExpensesForYear = function(year) {
     const categoryBreakdown = {};
     const allDeviations = [];
 
-    // Recurring costs run 12 times a year
+    // Recurring costs run only for months in curYear where startMonthKey <= YYYY-MM
     (data.recurring || []).forEach(item => {
         if (item.active === false) return;
+        let activeMonths = 0;
+        for (let m = 1; m <= 12; m++) {
+            const mKey = `${curYear}-${String(m).padStart(2, '0')}`;
+            if (isRecurringExpenseActiveInMonth(item, mKey)) {
+                activeMonths++;
+            }
+        }
+        if (activeMonths === 0) return;
+
         const grossMonthly = parseFloat(item.amount) || 0;
         const rate = parseFloat(item.taxRate) || 0;
         const netMonthly = rate > 0 ? (grossMonthly / (1 + rate / 100)) : grossMonthly;
         const vatMonthly = grossMonthly - netMonthly;
 
-        const grossAnnual = grossMonthly * 12;
-        const netAnnual = netMonthly * 12;
-        const vatAnnual = vatMonthly * 12;
+        const grossAnnual = grossMonthly * activeMonths;
+        const netAnnual = netMonthly * activeMonths;
+        const vatAnnual = vatMonthly * activeMonths;
 
         totalGross += grossAnnual;
         totalNet += netAnnual;
@@ -10403,7 +10570,7 @@ window.getExpensesForYear = function(year) {
 
     // Year deviations
     (data.deviations || []).forEach(item => {
-        if ((item.monthKey || '').startsWith(String(curYear))) {
+        if ((item.monthKey || '').startsWith(String(curYear) + '-')) {
             const gross = parseFloat(item.amount) || 0;
             const rate = parseFloat(item.taxRate) || 0;
             const net = rate > 0 ? (gross / (1 + rate / 100)) : gross;
@@ -10521,19 +10688,21 @@ window.renderExpensesView = function() {
     const elDevVal = document.getElementById('exp-kpi-deviations-val');
     const elDevSub = document.getElementById('exp-kpi-deviations-sub');
     const elAnnVal = document.getElementById('exp-kpi-annual-val');
+    const elAnnYear = document.getElementById('exp-kpi-annual-year');
 
     if (elPeriod) elPeriod.textContent = `${monthName} ${curYear}`;
     if (elTotVal) elTotVal.textContent = formatCurrency(monthExp.totalGross);
     if (elTotSub) elTotSub.textContent = `Netto: ${formatCurrency(monthExp.totalNet)} | MwSt: ${formatCurrency(monthExp.estimatedVat)}`;
     if (elRecVal) elRecVal.textContent = formatCurrency(monthExp.recurringTotal);
-    if (elRecSub) elRecSub.textContent = `Laufende Basis jeden Monat`;
+    if (elRecSub) elRecSub.textContent = `Laufende Kosten in ${monthName} ${curYear}`;
     if (elDevVal) elDevVal.textContent = formatCurrency(monthExp.deviationsTotal);
-    if (elDevSub) elDevSub.textContent = `${monthExp.deviationsList.length} Abweichung(en) in ${monthName}`;
+    if (elDevSub) elDevSub.textContent = `${monthExp.deviationsList.length} einmalige Ausgabe(n) in ${monthName}`;
     if (elAnnVal) elAnnVal.textContent = formatCurrency(yearExp.totalGross);
+    if (elAnnYear) elAnnYear.textContent = String(curYear);
 
     // 3. Tab 1: Monats-Ausgaben & Abweichungen
     const devTitle = document.getElementById('exp-deviations-section-title');
-    if (devTitle) devTitle.textContent = `Monatsspezifische Abweichungen & Sonderausgaben (${monthName} ${curYear})`;
+    if (devTitle) devTitle.textContent = `Einmalige Ausgaben & Abweichungen (${monthName} ${curYear})`;
 
     const devContainer = document.getElementById('exp-deviations-container');
     if (devContainer) {
@@ -10541,11 +10710,8 @@ window.renderExpensesView = function() {
             devContainer.innerHTML = `
                 <div style="padding: 24px; text-align: center; color: #64748b;">
                     <div style="font-size: 1.5rem; margin-bottom: 6px;">✨</div>
-                    <strong style="color: #0f172a; display: block; margin-bottom: 4px;">Keine Sonderabweichungen für ${monthName} ${curYear}</strong>
-                    <p style="font-size: 0.85rem; color: #94a3b8; margin: 0 0 14px 0;">In diesem Monat gelten ausschließlich die regulären monatlichen Fixkosten.</p>
-                    <button type="button" class="neu-btn neu-btn-primary" onclick="openAddExpenseModal('deviation')" style="font-size: 0.8rem; padding: 6px 14px;">
-                        + Erste Monatsabweichung für ${monthName} erfassen
-                    </button>
+                    <strong style="color: #0f172a; display: block; margin-bottom: 4px;">Keine einmaligen Sonderausgaben für ${monthName} ${curYear}</strong>
+                    <p style="font-size: 0.85rem; color: #94a3b8; margin: 0;">In diesem Monat fallen nur die unten aufgeführten laufenden Fixkosten an. Über „+ Ausgabe erfassen“ können Sie oben eine Ausgabe nur für diesen Monat eintragen.</p>
                 </div>
             `;
         } else {
@@ -10614,10 +10780,14 @@ window.renderExpensesView = function() {
     const recContainer = document.getElementById('exp-recurring-container');
     if (recContainer) {
         const data = getExpensesData();
-        const activeRecurring = (data.recurring || []).filter(r => r.active !== false);
+        const selectedFullKey = `${curYear}-${curMonth}`;
+        const activeRecurring = (data.recurring || []).filter(r => isRecurringExpenseActiveInMonth(r, selectedFullKey));
 
         let recRows = '';
         activeRecurring.forEach(r => {
+            const startBadge = (r.startMonthKey && r.startMonthKey !== 'all')
+                ? `Ab ${formatExpenseMonthKeyShort(r.startMonthKey)}`
+                : 'Dauerhaft aktiv';
             recRows += `
                 <tr style="border-bottom: 1px solid #f1f5f9;">
                     <td style="padding: 10px 14px;">
@@ -10634,7 +10804,7 @@ window.renderExpensesView = function() {
                         ${r.taxRate || 0}% MwSt
                     </td>
                     <td style="padding: 10px 14px; text-align: center;">
-                        <span class="expenses-status-pill paid">Dauerhaft aktiv</span>
+                        <span class="expenses-status-pill paid">${escapeHtml(startBadge)}</span>
                     </td>
                     <td style="padding: 10px 14px; text-align: right; white-space: nowrap;">
                         <button type="button" class="neu-btn" onclick="openEditExpenseModal('${r.id}', false)" title="Fixkosten anpassen" style="padding: 5px 12px; font-size: 0.8rem; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;">
@@ -10655,7 +10825,7 @@ window.renderExpensesView = function() {
                             <th style="padding: 8px 14px;">Kategorie</th>
                             <th style="padding: 8px 14px; text-align: right;">Monatlicher Betrag</th>
                             <th style="padding: 8px 14px; text-align: center;">Vorsteuer</th>
-                            <th style="padding: 8px 14px; text-align: center;">Status</th>
+                            <th style="padding: 8px 14px; text-align: center;">Laufzeit / Status</th>
                             <th style="padding: 8px 14px; text-align: right;">Aktion</th>
                         </tr>
                     </thead>
@@ -10672,10 +10842,14 @@ window.renderExpensesView = function() {
         let masterRows = '';
         (data.recurring || []).forEach(r => {
             const isActive = r.active !== false;
+            const startLabel = (r.startMonthKey && r.startMonthKey !== 'all')
+                ? `Ab ${formatExpenseMonthKeyShort(r.startMonthKey)}`
+                : 'Alle Monate';
             masterRows += `
                 <tr style="border-bottom: 1px solid #f1f5f9; ${isActive ? '' : 'opacity: 0.5;'}">
                     <td style="padding: 10px 14px;">
                         <strong style="color: #0f172a; font-size: 0.88rem;">${escapeHtml(r.title)}</strong>
+                        <div style="font-size: 0.74rem; color: #0284c7; font-weight: 600; margin-top: 2px;">Gültigkeit: ${escapeHtml(startLabel)}</div>
                         ${r.notes ? `<div style="font-size: 0.74rem; color: #64748b;">${escapeHtml(r.notes)}</div>` : ''}
                     </td>
                     <td style="padding: 10px 14px;">
@@ -10809,6 +10983,81 @@ window.renderExpensesView = function() {
 
 // --- Modal & Form Actions ---
 
+window.populateExpenseTargetMonthOptions = function(includeAllOption, preferredVal) {
+    const monthSelect = document.getElementById('exp-target-month');
+    if (!monthSelect) return;
+
+    const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
+    const curMonth = window.expensesSelectedMonth || '09';
+    const fallbackMonth = `${curYear}-${curMonth}`;
+    const targetVal = preferredVal || monthSelect.value || fallbackMonth;
+
+    let optionsHtml = '';
+    if (includeAllOption) {
+        optionsHtml += `<option value="all">Alle Monate (durchgehend / Basis)</option>`;
+    }
+
+    const years = [2025, 2026, 2027];
+    years.forEach(yr => {
+        for (let m = 0; m < 12; m++) {
+            const val = `${yr}-${String(m + 1).padStart(2, '0')}`;
+            const label = `${GERMAN_MONTH_NAMES[m]} ${yr}`;
+            optionsHtml += `<option value="${val}">${label}</option>`;
+        }
+    });
+
+    monthSelect.innerHTML = optionsHtml;
+
+    if (targetVal && targetVal !== 'all') {
+        const exists = Array.from(monthSelect.options).some(opt => opt.value === targetVal);
+        if (!exists) {
+            const extra = document.createElement('option');
+            extra.value = targetVal;
+            extra.textContent = formatExpenseMonthKeyShort(targetVal);
+            monthSelect.appendChild(extra);
+        }
+        monthSelect.value = targetVal;
+    } else if (targetVal === 'all' && includeAllOption) {
+        monthSelect.value = 'all';
+    } else {
+        monthSelect.value = fallbackMonth;
+    }
+};
+
+window.toggleExpenseRecurringCheckbox = function(isChecked) {
+    const labelEl = document.getElementById('exp-month-label');
+    const cardEl = document.getElementById('exp-recurring-checkbox-card');
+    const hintEl = document.getElementById('exp-recurring-checkbox-hint');
+    const monthSelect = document.getElementById('exp-target-month');
+
+    const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
+    const curMonth = window.expensesSelectedMonth || '09';
+    const fallbackMonth = `${curYear}-${curMonth}`;
+    const prevVal = monthSelect ? monthSelect.value : fallbackMonth;
+
+    populateExpenseTargetMonthOptions(!!isChecked, (!isChecked && prevVal === 'all') ? fallbackMonth : prevVal);
+
+    if (labelEl) {
+        labelEl.textContent = isChecked ? 'Laufend ab Monat *' : 'Gilt für Monat *';
+    }
+    if (cardEl) {
+        cardEl.style.borderColor = isChecked ? '#0284c7' : '#cbd5e1';
+        cardEl.style.background = isChecked ? '#f0f9ff' : '#f8fafc';
+    }
+    if (hintEl) {
+        hintEl.textContent = isChecked
+            ? 'Aktiv: Diese Ausgabe wird ab dem gewählten Monat jeden Folgemonat als laufende Fixkosten übernommen.'
+            : 'Ohne Haken gilt diese Ausgabe nur einmalig für den gewählten Monat.';
+    }
+};
+
+window.toggleExpenseModalType = function(mode) {
+    const isRec = (mode === 'recurring');
+    const chk = document.getElementById('exp-recurring-checkbox');
+    if (chk) chk.checked = isRec;
+    toggleExpenseRecurringCheckbox(isRec);
+};
+
 window.openAddExpenseModal = function(mode) {
     const modal = document.getElementById('expense-entry-modal');
     const titleEl = document.getElementById('exp-modal-title');
@@ -10818,20 +11067,15 @@ window.openAddExpenseModal = function(mode) {
     if (form) form.reset();
     document.getElementById('exp-edit-id').value = '';
 
-    const isDev = (mode === 'deviation');
-    const devRadio = document.getElementById('exp-mode-deviation');
-    const recRadio = document.getElementById('exp-mode-recurring');
-    if (devRadio && recRadio) {
-        devRadio.checked = isDev;
-        recRadio.checked = !isDev;
-    }
-    toggleExpenseModalType(isDev ? 'deviation' : 'recurring');
-
-    // Default target month & date
+    const isRec = (mode === 'recurring');
     const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
-    const curMonth = window.expensesSelectedMonth || '03';
-    const monthSelect = document.getElementById('exp-target-month');
-    if (monthSelect) monthSelect.value = `${curYear}-${curMonth}`;
+    const curMonth = window.expensesSelectedMonth || '09';
+    const selectedMonthKey = `${curYear}-${curMonth}`;
+
+    const chk = document.getElementById('exp-recurring-checkbox');
+    if (chk) chk.checked = isRec;
+    populateExpenseTargetMonthOptions(isRec, selectedMonthKey);
+    toggleExpenseRecurringCheckbox(isRec);
 
     const dateInput = document.getElementById('exp-target-date');
     if (dateInput) {
@@ -10840,7 +11084,7 @@ window.openAddExpenseModal = function(mode) {
         dateInput.value = `${dStr}.${curMonth}.${curYear}`;
     }
 
-    if (titleEl) titleEl.textContent = isDev ? "Monats-Abweichung / Sonderausgabe erfassen" : "Regulären Fixkosten-Block erfassen";
+    if (titleEl) titleEl.textContent = isRec ? "Laufende Fixkosten ab Monat anlegen" : "Ausgabe erfassen";
     if (deleteBtn) deleteBtn.style.display = 'none';
     if (modal) {
         modal.style.display = 'flex';
@@ -10889,24 +11133,18 @@ window.openEditExpenseModal = function(id, isDeviation) {
         editIdEl.value = (isDev ? 'dev:' : 'rec:') + String(item.id);
     }
 
-    const devRadio = document.getElementById('exp-mode-deviation');
-    const recRadio = document.getElementById('exp-mode-recurring');
-    if (devRadio && recRadio) {
-        devRadio.checked = isDev;
-        recRadio.checked = !isDev;
-    }
-    toggleExpenseModalType(isDev ? 'deviation' : 'recurring');
+    const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
+    const curMonth = window.expensesSelectedMonth || '09';
+    const fallbackMonth = `${curYear}-${curMonth}`;
+    const isRec = !isDev;
 
-    const monthSelect = document.getElementById('exp-target-month');
-    if (monthSelect) {
-        if (item.monthKey) {
-            monthSelect.value = item.monthKey;
-        } else {
-            const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
-            const curMonth = window.expensesSelectedMonth || '09';
-            monthSelect.value = `${curYear}-${curMonth}`;
-        }
-    }
+    const chk = document.getElementById('exp-recurring-checkbox');
+    if (chk) chk.checked = isRec;
+    const preferredMonth = isDev
+        ? (item.monthKey || fallbackMonth)
+        : (item.startMonthKey || 'all');
+    populateExpenseTargetMonthOptions(isRec, preferredMonth);
+    toggleExpenseRecurringCheckbox(isRec);
 
     const dateInput = document.getElementById('exp-target-date');
     if (dateInput) {
@@ -10951,7 +11189,7 @@ window.openEditExpenseModal = function(id, isDeviation) {
     }
 
     if (titleEl) {
-        titleEl.textContent = isDev ? "Monats-Abweichung bearbeiten" : "Fixkosten-Vorlage anpassen";
+        titleEl.textContent = isDev ? "Monats-Ausgabe bearbeiten" : "Laufende Fixkosten bearbeiten";
     }
     if (deleteBtn) {
         deleteBtn.style.display = 'inline-flex';
@@ -10972,13 +11210,6 @@ window.closeExpenseModal = function() {
     if (editIdEl) editIdEl.value = '';
 };
 
-window.toggleExpenseModalType = function(mode) {
-    const monthRow = document.getElementById('exp-month-select-row');
-    if (monthRow) {
-        monthRow.style.display = (mode === 'deviation') ? 'grid' : 'none';
-    }
-};
-
 window.handleSaveExpense = function(e) {
     if (e && e.preventDefault) e.preventDefault();
 
@@ -10990,9 +11221,15 @@ window.handleSaveExpense = function(e) {
     const status = document.getElementById('exp-status-input')?.value || 'paid';
     const notes = (document.getElementById('exp-notes-input')?.value || '').trim();
 
-    let isDeviation = true;
-    const devRadio = document.getElementById('exp-mode-deviation');
-    if (devRadio) isDeviation = devRadio.checked;
+    const isRecurring = !!document.getElementById('exp-recurring-checkbox')?.checked;
+    const isDeviation = !isRecurring;
+
+    const curYear = window.expensesSelectedYear === 'all' ? 2026 : (parseInt(window.expensesSelectedYear, 10) || 2026);
+    const curMonth = window.expensesSelectedMonth || '09';
+    const fallbackMonth = `${curYear}-${curMonth}`;
+    const rawSelectedMonth = document.getElementById('exp-target-month')?.value || fallbackMonth;
+    const targetMonthKey = (rawSelectedMonth && rawSelectedMonth !== 'all') ? rawSelectedMonth : fallbackMonth;
+    const recurringStartKey = (rawSelectedMonth && rawSelectedMonth !== 'all') ? rawSelectedMonth : 'all';
 
     if (!title) {
         showToast("Bitte eine Bezeichnung für die Ausgabe angeben.");
@@ -11014,11 +11251,10 @@ window.handleSaveExpense = function(e) {
         const foundInRecIdx = data.recurring.findIndex(r => String(r.id) === String(rawId));
 
         if (isDeviation) {
-            const monthKey = document.getElementById('exp-target-month')?.value || '2026-09';
+            const monthKey = targetMonthKey;
             const date = (document.getElementById('exp-target-date')?.value || '').trim() || new Date().toLocaleDateString('de-DE');
 
             if (foundInDevIdx !== -1) {
-                // Abweichung in place überschreiben
                 data.deviations[foundInDevIdx] = {
                     ...data.deviations[foundInDevIdx],
                     title,
@@ -11031,7 +11267,6 @@ window.handleSaveExpense = function(e) {
                     date
                 };
             } else if (foundInRecIdx !== -1) {
-                // War vorher Fixkosten, jetzt als Monats-Abweichung gespeichert
                 data.recurring.splice(foundInRecIdx, 1);
                 data.deviations.push({
                     id: rawId.startsWith('dev-') ? rawId : ('dev-' + Date.now()),
@@ -11045,7 +11280,6 @@ window.handleSaveExpense = function(e) {
                     notes
                 });
             } else {
-                // Fallback
                 data.deviations.push({
                     id: 'dev-' + Date.now(),
                     monthKey,
@@ -11058,12 +11292,11 @@ window.handleSaveExpense = function(e) {
                     notes
                 });
             }
-            showToast(`Monats-Abweichung „${title}“ aktualisiert.`);
+            showToast(`Einmalige Ausgabe „${title}“ für ${formatExpenseMonthKeyShort(monthKey)} gespeichert.`);
         } else {
-            // Fixkosten-Block
+            const recStartPatch = (recurringStartKey === 'all') ? undefined : recurringStartKey;
             if (foundInRecIdx !== -1) {
-                // Bestehenden Fixkosten-Eintrag in place überschreiben
-                data.recurring[foundInRecIdx] = {
+                const updatedRec = {
                     ...data.recurring[foundInRecIdx],
                     title,
                     amount,
@@ -11073,10 +11306,15 @@ window.handleSaveExpense = function(e) {
                     notes,
                     active: data.recurring[foundInRecIdx].active !== false
                 };
+                if (recStartPatch) {
+                    updatedRec.startMonthKey = recStartPatch;
+                } else {
+                    delete updatedRec.startMonthKey;
+                }
+                data.recurring[foundInRecIdx] = updatedRec;
             } else if (foundInDevIdx !== -1) {
-                // War vorher Abweichung, jetzt dauerhafte Fixkosten
                 data.deviations.splice(foundInDevIdx, 1);
-                data.recurring.push({
+                const newRec = {
                     id: rawId.startsWith('rec-') ? rawId : ('rec-' + Date.now()),
                     title,
                     amount,
@@ -11085,10 +11323,11 @@ window.handleSaveExpense = function(e) {
                     status,
                     notes,
                     active: true
-                });
+                };
+                if (recStartPatch) newRec.startMonthKey = recStartPatch;
+                data.recurring.push(newRec);
             } else {
-                // Fallback
-                data.recurring.push({
+                const newRec = {
                     id: 'rec-' + Date.now(),
                     title,
                     amount,
@@ -11097,14 +11336,16 @@ window.handleSaveExpense = function(e) {
                     status,
                     notes,
                     active: true
-                });
+                };
+                if (recStartPatch) newRec.startMonthKey = recStartPatch;
+                data.recurring.push(newRec);
             }
-            showToast(`Fixkosten-Block „${title}“ aktualisiert.`);
+            showToast(`Laufende Fixkosten „${title}“ (${recurringStartKey === 'all' ? 'Alle Monate' : 'ab ' + formatExpenseMonthKeyShort(recurringStartKey)}) aktualisiert.`);
         }
     } else {
         // NEUER EINTRAG
         if (isDeviation) {
-            const monthKey = document.getElementById('exp-target-month')?.value || '2026-09';
+            const monthKey = targetMonthKey;
             const date = (document.getElementById('exp-target-date')?.value || '').trim() || new Date().toLocaleDateString('de-DE');
             const newDev = {
                 id: 'dev-' + Date.now(),
@@ -11118,7 +11359,7 @@ window.handleSaveExpense = function(e) {
                 notes
             };
             data.deviations.push(newDev);
-            showToast(`Monats-Abweichung „${title}“ (${formatCurrency(amount)}) gespeichert.`);
+            showToast(`Ausgabe „${title}“ (${formatCurrency(amount)}) nur für ${formatExpenseMonthKeyShort(monthKey)} gespeichert.`);
         } else {
             const newRec = {
                 id: 'rec-' + Date.now(),
@@ -11130,8 +11371,11 @@ window.handleSaveExpense = function(e) {
                 notes,
                 active: true
             };
+            if (recurringStartKey !== 'all') {
+                newRec.startMonthKey = recurringStartKey;
+            }
             data.recurring.push(newRec);
-            showToast(`Laufender Fixkostenblock „${title}“ (${formatCurrency(amount)}/Monat) angelegt.`);
+            showToast(`Laufende Fixkosten „${title}“ (${formatCurrency(amount)}/Monat, ${recurringStartKey === 'all' ? 'Alle Monate' : 'ab ' + formatExpenseMonthKeyShort(recurringStartKey)}) angelegt.`);
         }
     }
 
@@ -11196,7 +11440,7 @@ window.exportExpensesToCsv = function() {
     (data.recurring || []).forEach(r => {
         rows.push([
             "Dauerhafte Fixkosten",
-            "Jeden Monat",
+            (r.startMonthKey && r.startMonthKey !== 'all') ? `Ab ${r.startMonthKey}` : "Jeden Monat",
             `"${(r.title || '').replace(/"/g, '""')}"`,
             `"${(r.category || '').replace(/"/g, '""')}"`,
             (parseFloat(r.amount) || 0).toFixed(2),

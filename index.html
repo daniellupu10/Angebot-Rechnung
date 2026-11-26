@@ -307,6 +307,9 @@
                     </svg>
                     <span>Archiv leeren (Admin)</span>
                 </button>
+                <button type="button" class="neu-btn" onclick="createNewCreditNoteInGenerator()" title="Neue Gutschrift für Kunden anlegen" style="font-size: 0.8rem; padding: 7px 12px; display: inline-flex; align-items: center; gap: 5px; border-radius: 8px; background: #f5f3ff; color: #6d28d9; border: 1px solid #c4b5fd; font-weight: 700; cursor: pointer;">
+                    <span>+ Gutschrift</span>
+                </button>
                 <button type="button" class="neu-btn neu-btn-primary" onclick="createNewInvoiceInGenerator()" title="Neue Rechnung anlegen">
                     <span>Neuer Beleg</span>
                 </button>
@@ -325,7 +328,7 @@
             <div class="neu-screen-header-card">
                 <div class="neu-screen-title-wrap">
                     <h1>Rechnungs-Übersicht & Belegarchiv</h1>
-                    <p>Alle erstellten Rechnungen der Palnau Gartenbau GmbH • Nach Monat, Quartal, Jahr und Kunde gefiltert</p>
+                    <p>Alle erstellten Rechnungen & Gutschriften der Palnau Gartenbau GmbH • Nach Monat, Quartal, Jahr und Kunde gefiltert</p>
                 </div>
                 <div class="neu-screen-header-tabs">
                     <button type="button" class="neu-view-toggle-tab active" onclick="switchAppView('overview')">
@@ -425,14 +428,14 @@
                         <input 
                             type="text" 
                             id="overview-search-input" 
-                            placeholder="Kunde, Adresse, RE-Nr. filtern..." 
+                            placeholder="Kunde, Adresse, RE-/GS-Nr. filtern..." 
                             oninput="handleOverviewSearch(this.value)"
                         >
                         <button type="button" id="overview-search-clear" onclick="clearOverviewSearch()" title="Suche löschen" style="display: none; background: none; border: none; cursor: pointer; color: var(--text-muted); font-size: 0.85rem; padding: 2px 8px; line-height: 1;">✕</button>
                     </div>
                 </div>
 
-                <!-- Status Filter Segment: Offen, Bezahlt, Zahlungserinnerung (>7d), Mahnung (>14d) -->
+                <!-- Status Filter Segment: Offen, Bezahlt, Zahlungserinnerung (>7d), Mahnung (>14d), Gutschriften -->
                 <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; width: 100%; border-top: 1px dashed rgba(0,0,0,0.08); padding-top: 10px;">
                     <span style="font-size: 0.8rem; font-weight: 700; color: var(--text-secondary);">Zahlungsstatus:</span>
                     <div class="neu-filter-segmented" id="overview-status-filter-group">
@@ -450,6 +453,9 @@
                         </button>
                         <button type="button" class="neu-filter-pill" id="pill-status-bezahlt" onclick="setOverviewStatusFilter('bezahlt')" style="color: #047857; font-weight: 700;">
                             ✓ Bezahlt (<span id="status-count-bezahlt">0</span>)
+                        </button>
+                        <button type="button" class="neu-filter-pill" id="pill-status-gutschrift" onclick="setOverviewStatusFilter('gutschrift')" style="color: #6d28d9; font-weight: 700;">
+                            🧾 Gutschriften (<span id="status-count-gutschrift">0</span>)
                         </button>
                     </div>
                 </div>
@@ -1782,42 +1788,6 @@
                     <h1>Monatliche Betriebsausgaben & Kostenplan • Palnau Gartenbau GmbH</h1>
                     <p>Laufende Monatsfixkosten, monatsspezifische Sonderausgaben & Abweichungen für das Finanzcontrolling</p>
                 </div>
-                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                    <button type="button" class="neu-btn" onclick="openAddExpenseModal('recurring')" style="display: inline-flex; align-items: center; gap: 8px; font-weight: 700; padding: 9px 16px;" title="Dauerhaften Fixkosten-Block anlegen">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                            <rect x="2" y="4" width="20" height="16" rx="2"></rect>
-                            <line x1="6" y1="12" x2="18" y2="12"></line>
-                            <line x1="12" y1="6" x2="12" y2="18"></line>
-                        </svg>
-                        <span>+ Fixkosten anlegen</span>
-                    </button>
-                    <button type="button" class="neu-btn neu-btn-primary" onclick="openAddExpenseModal('deviation')" style="display: inline-flex; align-items: center; gap: 8px; font-weight: 700; padding: 9px 16px;" title="Sonderausgabe oder Monatsabweichung erfassen">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                            <line x1="12" y1="5" x2="12" y2="19"></line>
-                            <line x1="5" y1="12" x2="19" y2="12"></line>
-                        </svg>
-                        <span>+ Ausgabe erfassen</span>
-                    </button>
-                    <div class="neu-action-menu-wrap">
-                        <button type="button" class="neu-action-menu-trigger" onclick="toggleActionMenu(event, 'exp-screen-more-menu')" title="Weitere Optionen" style="width: 38px; height: 38px;">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                                <circle cx="12" cy="12" r="1.5"></circle>
-                                <circle cx="12" cy="5" r="1.5"></circle>
-                                <circle cx="12" cy="19" r="1.5"></circle>
-                            </svg>
-                        </button>
-                        <div class="neu-action-menu-dropdown" id="exp-screen-more-menu">
-                            <button type="button" class="neu-menu-item" onclick="closeAllActionMenus(); switchAppView('quarters');">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="20" x2="12" y2="10"></line><line x1="18" y1="20" x2="18" y2="4"></line><line x1="6" y1="20" x2="6" y2="16"></line></svg>
-                                <span>Zum Finanz-Dashboard</span>
-                            </button>
-                            <button type="button" class="neu-menu-item" onclick="closeAllActionMenus(); exportExpensesToCsv();">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                                <span>CSV Exportieren</span>
-                            </button>
-                        </div>
-                    </div>
-                </div>
             </div>
 
             <!-- Month & Year Slicer Bar -->
@@ -1874,7 +1844,7 @@
                     <div class="expenses-kpi-accent" style="background: #10b981;"></div>
                     <span class="expenses-kpi-label">
                         <span>Jahressumme Ausgaben</span>
-                        <span style="font-size: 0.7rem; color: #059669; font-weight: 700;">2026</span>
+                        <span id="exp-kpi-annual-year" style="font-size: 0.7rem; color: #059669; font-weight: 700;">2026</span>
                     </span>
                     <span class="expenses-kpi-value" id="exp-kpi-annual-val" style="color: #047857;">0,00 €</span>
                     <span class="expenses-kpi-sub">Gesamtkosten 12 Monate</span>
@@ -1887,12 +1857,10 @@
                 <div class="expenses-section-card">
                     <div class="expenses-section-header">
                         <div class="expenses-section-title">
-                            <span class="expenses-badge-deviation">Monats-Abweichungen</span>
+                            <span class="expenses-badge-deviation">Einmalige Monats-Ausgaben</span>
                             <span id="exp-deviations-section-title">Sonderausgaben für März 2026</span>
                         </div>
-                        <button type="button" class="neu-btn neu-btn-primary" onclick="openAddExpenseModal('deviation')" style="font-size: 0.78rem; padding: 6px 12px;">
-                            + Neue Monats-Abweichung einfügen
-                        </button>
+                        <span style="font-size: 0.78rem; color: #64748b;">Gilt nur für den ausgewählten Monat</span>
                     </div>
                     <div id="exp-deviations-container">
                         <!-- Populated by renderExpensesView() -->
@@ -1906,7 +1874,7 @@
                             <span class="expenses-badge-recurring">Laufende Fixkosten</span>
                             <span id="exp-recurring-section-title">Reguläre monatliche Kostenblöcke (März 2026)</span>
                         </div>
-                        <span style="font-size: 0.78rem; color: #64748b;">Laufen jeden Monat automatisch mit</span>
+                        <span style="font-size: 0.78rem; color: #64748b;">Laufen ab Startmonat automatisch jeden Monat mit</span>
                     </div>
                     <div id="exp-recurring-container">
                         <!-- Populated by renderExpensesView() -->
@@ -1921,9 +1889,7 @@
                         <div class="expenses-section-title">
                             <span>🔄 Master-Vorlage: Dauerhafte monatliche Betriebsausgaben</span>
                         </div>
-                        <button type="button" class="neu-btn neu-btn-primary" onclick="openAddExpenseModal('recurring')" style="font-size: 0.78rem; padding: 6px 12px;">
-                            + Neuen Fixkosten-Block anlegen
-                        </button>
+                        <span style="font-size: 0.78rem; color: #64748b;">Alle laufenden Fixkosten-Blöcke im Überblick</span>
                     </div>
                     <div style="padding: 12px 20px; background: #fffbeb; border-bottom: 1px solid #fef3c7; font-size: 0.8rem; color: #92400e;">
                         💡 <strong>Hinweis:</strong> Diese Kostenblöcke bilden das Basis-Budget für jeden Monat (z. B. Miete, Standardgehälter, Leasing). Weicht ein Monat davon ab, erfassen Sie dies einfach im Reiter <em>„Monats-Ausgaben & Abweichungen“</em>.
@@ -1974,13 +1940,16 @@
             </div>
 
             <div class="neu-header-center" style="display: flex; align-items: center; gap: 10px;">
-                <!-- Segmented Switch: Rechnung / Angebot -->
+                <!-- Segmented Switch: Rechnung / Angebot / Gutschrift -->
                 <div class="neu-segmented-switch" style="box-shadow: none; background: #e2e8f0; padding: 2px;">
                     <button class="neu-switch-btn active invoice-active" id="btn-mode-rechnung-top" data-type="rechnung" onclick="setDocType('rechnung')">
                         Rechnung
                     </button>
                     <button class="neu-switch-btn quote-active" id="btn-mode-angebot-top" data-type="angebot" onclick="setDocType('angebot')">
                         Angebot
+                    </button>
+                    <button class="neu-switch-btn credit-active" id="btn-mode-gutschrift-top" data-type="gutschrift" onclick="setDocType('gutschrift')">
+                        Gutschrift
                     </button>
                 </div>
                 <span id="gen-active-status-badge" class="gen-mode-indicator">Modus: Neuer Beleg</span>
@@ -2281,6 +2250,7 @@
                         <button type="button" class="preset-chip" onclick="setNotesPreset('30tage')">30 Tage (Angebot)</button>
                         <button type="button" class="preset-chip" onclick="setNotesPreset('skonto')">2% Skonto (7 Tage)</button>
                         <button type="button" class="preset-chip" onclick="setNotesPreset('bar')">Bar bei Abnahme</button>
+                        <button type="button" class="preset-chip" onclick="setNotesPreset('gutschrift')">Gutschrift / Erstattung</button>
                     </div>
                     <textarea id="doc-notes-input" class="doc-notes-textarea" rows="2" placeholder="Zahlungsbedingungen oder Gültigkeitshinweise eingeben..."></textarea>
                 </div>
@@ -2721,57 +2691,32 @@
             <form id="exp-entry-form" onsubmit="handleSaveExpense(event)" style="display: flex; flex-direction: column; gap: 14px; padding-top: 8px;">
                 <input type="hidden" id="exp-edit-id" value="">
 
-                <!-- Cost Type Switcher (Abweichung vs. Fixkosten) -->
-                <div>
-                    <label style="display: block; font-size: 0.76rem; font-weight: 800; color: var(--text-secondary); margin-bottom: 6px; text-transform: uppercase;">
-                        Ausgaben-Typ *
-                    </label>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-                        <label style="display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; cursor: pointer; background: #fff;">
-                            <input type="radio" name="exp-type-mode" id="exp-mode-deviation" value="deviation" checked onchange="toggleExpenseModalType(this.value)">
-                            <div>
-                                <strong style="display: block; font-size: 0.84rem; color: #be123c;">Monats-Abweichung</strong>
-                                <span style="font-size: 0.72rem; color: #64748b;">Sonderkosten für bestimmten Monat</span>
-                            </div>
-                        </label>
-                        <label style="display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; cursor: pointer; background: #fff;">
-                            <input type="radio" name="exp-type-mode" id="exp-mode-recurring" value="recurring" onchange="toggleExpenseModalType(this.value)">
-                            <div>
-                                <strong style="display: block; font-size: 0.84rem; color: #0369a1;">Dauerhafte Fixkosten</strong>
-                                <span style="font-size: 0.72rem; color: #64748b;">Laufend jeden Monat automatisch</span>
-                            </div>
-                        </label>
-                    </div>
-                </div>
-
-                <!-- Month Selector (only for deviation) -->
+                <!-- Month & Date Selector -->
                 <div id="exp-month-select-row" style="display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px;">
                     <div>
-                        <label style="display: block; font-size: 0.76rem; font-weight: 800; color: var(--text-secondary); margin-bottom: 4px; text-transform: uppercase;">
-                            Ziel-Monat der Abweichung *
+                        <label id="exp-month-label" style="display: block; font-size: 0.76rem; font-weight: 800; color: var(--text-secondary); margin-bottom: 4px; text-transform: uppercase;">
+                            Gilt für Monat *
                         </label>
                         <select id="exp-target-month" class="neu-inset-select" style="width: 100%; padding: 8px 12px; font-size: 0.88rem; font-weight: 700;">
-                            <option value="2026-01">Januar 2026</option>
-                            <option value="2026-02">Februar 2026</option>
-                            <option value="2026-03">März 2026</option>
-                            <option value="2026-04">April 2026</option>
-                            <option value="2026-05">Mai 2026</option>
-                            <option value="2026-06">Juni 2026</option>
-                            <option value="2026-07">Juli 2026</option>
-                            <option value="2026-08">August 2026</option>
-                            <option value="2026-09" selected>September 2026</option>
-                            <option value="2026-10">Oktober 2026</option>
-                            <option value="2026-11">November 2026</option>
-                            <option value="2026-12">Dezember 2026</option>
+                            <!-- Populated dynamically for 2025-2027 -->
                         </select>
                     </div>
                     <div>
                         <label style="display: block; font-size: 0.76rem; font-weight: 800; color: var(--text-secondary); margin-bottom: 4px; text-transform: uppercase;">
                             Beleg-Datum
                         </label>
-                        <input type="text" id="exp-target-date" class="neu-input" placeholder="z. B. 15.03.2026" style="width: 100%;">
+                        <input type="text" id="exp-target-date" class="neu-input" placeholder="z. B. 15.09.2026" style="width: 100%;">
                     </div>
                 </div>
+
+                <!-- Recurring Option Checkbox -->
+                <label id="exp-recurring-checkbox-card" style="display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; border: 1.5px solid #cbd5e1; border-radius: 10px; cursor: pointer; background: #f8fafc; transition: border-color 0.15s, background 0.15s;">
+                    <input type="checkbox" id="exp-recurring-checkbox" onchange="toggleExpenseRecurringCheckbox(this.checked)" style="margin-top: 2px; width: 17px; height: 17px; accent-color: #0284c7; cursor: pointer;">
+                    <div>
+                        <strong style="display: block; font-size: 0.86rem; color: #0f172a;">Ab diesem Monat als laufende Kosten übernehmen</strong>
+                        <span id="exp-recurring-checkbox-hint" style="font-size: 0.74rem; color: #64748b; display: block; margin-top: 2px;">Ohne Haken gilt diese Ausgabe nur einmalig für den gewählten Monat.</span>
+                    </div>
+                </label>
 
                 <!-- Title -->
                 <div>

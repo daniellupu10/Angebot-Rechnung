@@ -542,6 +542,30 @@ const SAMPLE_QUOTE_DATA = {
     notesText: "Wir freuen uns über Ihr Interesse. Dieses Angebot ist 30 Tage ab Ausstellungsdatum gültig. Bei Auftragserteilung bitten wir um kurze schriftliche Bestätigung."
 };
 
+const SAMPLE_CREDIT_DATA = {
+    docType: "gutschrift",
+    docNumber: "GS-2026-0001",
+    docDate: new Date().toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }),
+    servicePeriod: "Bezug: Teilgutschrift / Nachlass",
+    client: {
+        name: "Familie Weber",
+        street: "Sonnenhang 14",
+        zipCity: "75179 Pforzheim"
+    },
+    items: [
+        {
+            title: "Gutschrift - Nachträglicher Preisnachlass / Rückvergütung",
+            description: "Kulanzgutschrift für nicht benötigtes Pflanzmaterial inkl. anteiliger Arbeitszeit",
+            quantity: 1,
+            unit: "Psch",
+            price: 120.00,
+            total: 120.00
+        }
+    ],
+    taxRate: 19,
+    notesText: "Der oben genannte Gutschriftsbetrag wird innerhalb von 7 Tagen auf Ihr angegebenes Konto erstattet bzw. mit bestehenden Forderungen verrechnet."
+};
+
 // ==========================================================================
 // ARCHIVIERTE ANGEBOTE (STAMMDATEN-SEED FÜR ANGEBOTS-ÜBERSICHT)
 // ==========================================================================
@@ -1423,10 +1447,11 @@ function generateXRechnungXML(invoice) {
         }
     }
 
-    const netTotal = parseFloat(invoice.netTotal || 0).toFixed(2);
-    const taxAmount = parseFloat(invoice.taxAmount || 0).toFixed(2);
-    const grossTotal = parseFloat(invoice.grossTotal || 0).toFixed(2);
+    const netTotal = parseFloat((invoice.netTotal !== undefined ? invoice.netTotal : invoice.totalNet) || 0).toFixed(2);
+    const taxAmount = parseFloat((invoice.taxAmount !== undefined ? invoice.taxAmount : invoice.totalTax) || 0).toFixed(2);
+    const grossTotal = parseFloat((invoice.grossTotal !== undefined ? invoice.grossTotal : invoice.totalGross) || 0).toFixed(2);
     const taxRate = parseFloat(invoice.taxRate || 19).toFixed(2);
+    const isCreditNote = (invoice.docType === 'gutschrift' || String(invoice.docNumber || '').toUpperCase().startsWith('GS-'));
 
     // Build Line Items XML
     const itemsXml = (invoice.items || []).map((item, idx) => {
@@ -1480,12 +1505,12 @@ function generateXRechnungXML(invoice) {
     </rsm:ExchangedDocumentContext>
     <rsm:ExchangedDocument>
         <ram:ID>${escapeXml(invoice.docNumber)}</ram:ID>
-        <ram:TypeCode>380</ram:TypeCode>
+        <ram:TypeCode>${isCreditNote ? '381' : '380'}</ram:TypeCode>
         <ram:IssueDateTime>
             <udt:DateTimeString format="102">${dateYmd}</udt:DateTimeString>
         </ram:IssueDateTime>
         <ram:IncludedNote>
-            <ram:Content>${escapeXml(invoice.notesText || "Zahlbar innerhalb von 7 Tagen.")}</ram:Content>
+            <ram:Content>${escapeXml(invoice.notesText || (isCreditNote ? "Gutschriftsbetrag wird erstattet bzw. verrechnet." : "Zahlbar innerhalb von 7 Tagen."))}</ram:Content>
             <ram:SubjectCode>ADU</ram:SubjectCode>
         </ram:IncludedNote>
     </rsm:ExchangedDocument>
